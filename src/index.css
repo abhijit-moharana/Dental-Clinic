@@ -1,0 +1,225 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #FAF9F6;
+    color: #132A2E;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  :focus-visible {
+    outline: 2px solid #0D6E6E;
+    outline-offset: 2px;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Opening Hero Center-Outward Reveal
+   --------------------------------------------------------------------------- */
+@keyframes heroClipReveal {
+  0% {
+    clip-path: inset(16% 20% round 24px);
+  }
+  100% {
+    clip-path: inset(0% 0% round 0px);
+  }
+}
+
+@keyframes heroImageZoom {
+  0% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes heroTextGlide {
+  0% {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes heroScrollCueFade {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes scrollLinePulse {
+  0%, 100% {
+    transform: scaleY(0.7);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.hero-clip-reveal {
+  will-change: clip-path;
+  animation: heroClipReveal 1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.hero-image-zoom {
+  will-change: transform;
+  animation: heroImageZoom 1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.hero-text-glide {
+  will-change: transform, opacity;
+  animation: heroTextGlide 0.75s cubic-bezier(0.22, 1, 0.36, 1) 0.4s both;
+}
+
+.hero-scroll-cue {
+  will-change: transform, opacity;
+  animation: heroScrollCueFade 0.6s cubic-bezier(0.22, 1, 0.36, 1) 0.75s both;
+}
+
+.scroll-line-pulse {
+  transform-origin: top center;
+  animation: scrollLinePulse 2.2s ease-in-out infinite;
+}
+
+/* ---------------------------------------------------------------------------
+   Hover Blow-Up (Scale & Lift) Micro-Interactions
+   Scoped to pointer devices so touch taps never stick enlarged.
+   --------------------------------------------------------------------------- */
+.hover-pop-btn {
+  transition:
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 200ms ease,
+    border-color 200ms ease,
+    color 200ms ease;
+}
+
+.hover-pop-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.hover-pop-card {
+  position: relative;
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 240ms ease,
+    background-color 240ms ease;
+}
+
+.hover-pop-card-press:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.hover-pop-photo {
+  position: relative;
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hover-pop-photo-img {
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hover-pop-nav {
+  transition:
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 200ms ease,
+    opacity 200ms ease;
+}
+
+.hover-pop-nav:active {
+  transform: scale(0.98);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hover-pop-btn:hover:not(:disabled) {
+    transform: translateY(-2px) scale(1.05);
+    box-shadow: 0 12px 24px -10px rgba(15, 41, 46, 0.24);
+  }
+
+  .hover-pop-btn:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .hover-pop-card:hover {
+    z-index: 10;
+    transform: translateY(-4px) scale(1.03);
+    box-shadow: 0 22px 38px -14px rgba(15, 41, 46, 0.16);
+    border-color: rgba(13, 110, 110, 0.35);
+  }
+
+  .hover-pop-card-press:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .hover-pop-photo:hover {
+    z-index: 10;
+    transform: scale(1.02);
+    box-shadow: 0 22px 40px -16px rgba(15, 41, 46, 0.2);
+  }
+
+  .hover-pop-photo:hover .hover-pop-photo-img {
+    transform: scale(1.07);
+  }
+
+  .hover-pop-nav:hover {
+    transform: scale(1.06);
+  }
+
+  .hover-pop-nav:active {
+    transform: scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-clip-reveal,
+  .hero-image-zoom,
+  .hero-text-glide,
+  .hero-scroll-cue,
+  .scroll-line-pulse {
+    animation: none !important;
+    clip-path: inset(0% 0% round 0px) !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+
+  .hover-pop-btn,
+  .hover-pop-card,
+  .hover-pop-photo,
+  .hover-pop-photo-img,
+  .hover-pop-nav {
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
