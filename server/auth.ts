@@ -2,12 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
+import { hasAdminClaim, verifyIdTokenWithAdmin } from './firebaseAdmin.js';
+import { db, type DbUser } from './db.js';
 
 export type UserRole = 'patient' | 'admin';
 
 export interface SessionPayload {
   userId: number;
   role: UserRole;
+  firebaseUid?: string;
   exp: number;
 }
 
@@ -15,6 +18,7 @@ export interface AuthenticatedRequest extends Request {
   user?: {
     id: number;
     role: UserRole;
+    firebaseUid?: string;
   };
 }
 
@@ -94,8 +98,13 @@ export function verifySessionToken(token: string | undefined): SessionPayload | 
   }
 }
 
-export function setSessionCookie(res: Response, userId: number, role: UserRole): void {
-  const token = signSessionToken({ userId, role });
+export function setSessionCookie(
+  res: Response,
+  userId: number,
+  role: UserRole,
+  firebaseUid?: string
+): void {
+  const token = signSessionToken({ userId, role, firebaseUid });
   res.cookie(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: 'lax',
@@ -114,16 +123,46 @@ export function clearSessionCookie(res: Response): void {
   });
 }
 
-export function attachAuth(
+export async function attachAuth(
   req: AuthenticatedRequest,
   _res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
+  // 1. Check signed HttpOnly cookie first
   const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const session = verifySessionToken(token);
   if (session) {
-    req.user = { id: session.userId, role: session.role };
+    req.user = {
+      id: session.userId,
+      role: session.role,
+      firebaseUid: session.firebaseUid,
+    };
+    next();
+    return;
   }
+
+  // 2. Also support Authorization: Bearer <firebaseIdToken> verified by Firebase Admin SDK
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const idToken = authHeader.slice(7).trim();
+    try {
+      const decoded = await verifyIdTokenWithAdmin(idToken);
+      if (decoded) {
+        const role: UserRole = hasAdminClaim(decoded) ? 'admin' : 'patient';
+        const localUser = db
+          .prepare('SELECT id FROM users WHERE firebase_uid = ?')
+          .get(decoded.uid) as unknown as Pick<DbUser, 'id'> | undefined;
+        req.user = {
+          id: localUser?.id ?? 0,
+          role,
+          firebaseUid: decoded.uid,
+        };
+      }
+    } catch {
+      // Invalid or expired Firebase token; treat as unauthenticated
+    }
+  }
+
   next();
 }
 
@@ -137,7 +176,7 @@ export function requireAuth(role?: UserRole) {
       res.status(403).json({
         error:
           role === 'admin'
-            ? 'Restricted to Dentist / Admin accounts.'
+            ? 'Restricted to authorized Administrator accounts.'
             : 'Restricted to Patient accounts.',
       });
       return;

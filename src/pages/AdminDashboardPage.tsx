@@ -1,19 +1,29 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import {
+  Activity,
   AlertCircle,
   Calendar,
   CalendarCheck2,
   CalendarClock,
+  Check,
   CheckCheck,
   CheckCircle2,
   Clock,
+  Edit3,
   ExternalLink,
+  Eye,
+  EyeOff,
   LogOut,
   Mail,
+  MessageSquare,
   Phone,
   Plus,
   Search,
+  Shield,
+  Sparkles,
+  Star,
+  Trash2,
   UserCheck,
   UserPlus,
   X,
@@ -24,6 +34,11 @@ import { StatusBadge } from '@/components/StatusBadge';
 import { useAuth } from '@/context/AuthContext';
 import { ApiError, apiRequest } from '@/lib/api';
 import {
+  getAllFirestoreAppointments,
+  getFirestoreBookedSlots,
+  updateFirestoreAppointmentByAdmin,
+} from '@/lib/firebaseService';
+import {
   formatReadableDate,
   getMaxBookingIso,
   getTodayIso,
@@ -31,26 +46,68 @@ import {
 } from '@/lib/dateUtils';
 import type {
   AdminAppointment,
+  AdminOverviewData,
   AdminPatientOption,
   AdminSummary,
   AppointmentStatus,
   AvailabilityResponse,
+  ClinicEnquiry,
+  EnquiryStatus,
+  ManagedReviewItem,
+  ManagedServiceItem,
 } from '@/types/clinic';
+
+type AdminTab = 'overview' | 'appointments' | 'services' | 'reviews' | 'enquiries';
 
 export function AdminDashboardPage() {
   const { user, loading, logout } = useAuth();
   const navigate = useNavigate();
 
+  const [activeTab, setActiveTab] = useState<AdminTab>('appointments');
+
   const [appointments, setAppointments] = useState<AdminAppointment[]>([]);
   const [summary, setSummary] = useState<AdminSummary>({
     total: 0,
     today: 0,
+    pending: 0,
     confirmed: 0,
     rescheduled: 0,
     completed: 0,
     cancelled: 0,
   });
   const [fetching, setFetching] = useState(true);
+
+  // Overview, Services, Reviews, Enquiries State
+  const [overview, setOverview] = useState<AdminOverviewData | null>(null);
+  const [services, setServices] = useState<ManagedServiceItem[]>([]);
+  const [reviews, setReviews] = useState<ManagedReviewItem[]>([]);
+  const [enquiries, setEnquiries] = useState<ClinicEnquiry[]>([]);
+  const [enquiryFilter, setEnquiryFilter] = useState<'All' | EnquiryStatus>('All');
+
+  // Admin Claim Assignment State
+  const [claimEmail, setClaimEmail] = useState('');
+  const [claimMakeAdmin, setClaimMakeAdmin] = useState(true);
+  const [claimSaving, setClaimSaving] = useState(false);
+
+  // Service Form State
+  const [editingService, setEditingService] = useState<ManagedServiceItem | null>(null);
+  const [svcName, setSvcName] = useState('');
+  const [svcDuration, setSvcDuration] = useState(45);
+  const [svcSummary, setSvcSummary] = useState('');
+  const [svcIcon, setSvcIcon] = useState<ManagedServiceItem['icon']>('shield');
+  const [svcSaving, setSvcSaving] = useState(false);
+
+  // Review Form State
+  const [editingReview, setEditingReview] = useState<ManagedReviewItem | null>(null);
+  const [revPatient, setRevPatient] = useState('');
+  const [revTreatment, setRevTreatment] = useState('');
+  const [revRating, setRevRating] = useState(5);
+  const [revQuote, setRevQuote] = useState('');
+  const [revVisitLabel, setRevVisitLabel] = useState('Verified visit');
+  const [revSaving, setRevSaving] = useState(false);
+
+  // Enquiry Note Editor
+  const [enquiryDraftNotes, setEnquiryDraftNotes] = useState<Record<number, string>>({});
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string>('All');
@@ -108,13 +165,97 @@ export function AdminDashboardPage() {
       if (dateFilter) params.set('date', dateFilter);
       if (searchQuery.trim()) params.set('search', searchQuery.trim());
 
-      const res = await apiRequest<{
-        appointments: AdminAppointment[];
-        summary: AdminSummary;
-      }>(`/api/admin/appointments?${params.toString()}`);
+      const [res, firestoreAll] = await Promise.all([
+        apiRequest<{
+          appointments: AdminAppointment[];
+          summary: AdminSummary;
+        }>(`/api/admin/appointments?${params.toString()}`),
+        getAllFirestoreAppointments().catch(() => [] as AdminAppointment[]),
+      ]);
 
-      setAppointments(res.appointments);
-      setSummary(res.summary);
+      // Merge any Firestore appointments not already present in SQLite
+      const seenKeys = new Set(
+        res.appointments.map(
+          (a) => `${a.appointment_date}|${a.appointment_time}|${a.service_id}`
+        )
+      );
+
+      // Build map of Firestore IDs for synced items
+      const fbByKey = new Map<string, AdminAppointment>();
+      for (const fb of firestoreAll) {
+        fbByKey.set(
+          `${fb.appointment_date}|${fb.appointment_time}|${fb.service_id}`,
+          fb
+        );
+      }
+
+      const enrichedBackend = res.appointments.map((a) => {
+        const match = fbByKey.get(
+          `${a.appointment_date}|${a.appointment_time}|${a.service_id}`
+        );
+        return match?.firestore_id ? { ...a, firestore_id: match.firestore_id } : a;
+      });
+
+      const todayStr = getTodayIso();
+      const searchLower = searchQuery.trim().toLowerCase();
+      const extraFirestore = firestoreAll.filter((fb) => {
+        const key = `${fb.appointment_date}|${fb.appointment_time}|${fb.service_id}`;
+        if (seenKeys.has(key)) return false;
+        if (statusFilter !== 'All' && fb.status !== statusFilter) return false;
+        if (dateFilter === 'today' && fb.appointment_date !== todayStr) return false;
+        if (
+          dateFilter &&
+          dateFilter !== 'today' &&
+          fb.appointment_date !== dateFilter
+        ) {
+          return false;
+        }
+        if (searchLower) {
+          const hay = [
+            fb.patient_name,
+            fb.patient_email,
+            fb.patient_phone,
+            fb.service_name,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(searchLower)) return false;
+        }
+        return true;
+      });
+
+      const combined = [...enrichedBackend, ...extraFirestore].sort((a, b) =>
+        a.appointment_date === b.appointment_date
+          ? a.appointment_time.localeCompare(b.appointment_time)
+          : a.appointment_date.localeCompare(b.appointment_date)
+      );
+
+      // Add Firestore-only counts to summary
+      const firestoreOnlyForSummary = firestoreAll.filter(
+        (fb) =>
+          !seenKeys.has(
+            `${fb.appointment_date}|${fb.appointment_time}|${fb.service_id}`
+          )
+      );
+      const mergedSummary = { ...res.summary };
+      for (const fb of firestoreOnlyForSummary) {
+        mergedSummary.total += 1;
+        if (
+          fb.appointment_date === todayStr &&
+          (fb.status === 'Confirmed' || fb.status === 'Rescheduled')
+        ) {
+          mergedSummary.today += 1;
+        }
+        if (fb.status === 'Pending') mergedSummary.pending += 1;
+        if (fb.status === 'Confirmed') mergedSummary.confirmed += 1;
+        if (fb.status === 'Rescheduled') mergedSummary.rescheduled += 1;
+        if (fb.status === 'Completed') mergedSummary.completed += 1;
+        if (fb.status === 'Cancelled') mergedSummary.cancelled += 1;
+      }
+
+      setAppointments(combined);
+      setSummary(mergedSummary);
     } catch (err) {
       setBanner({
         type: 'error',
@@ -125,25 +266,61 @@ export function AdminDashboardPage() {
     }
   }, [statusFilter, dateFilter, searchQuery]);
 
+  const loadClinicData = useCallback(async () => {
+    try {
+      const [ovRes, svcRes, revRes, enqRes] = await Promise.all([
+        apiRequest<{ overview: AdminOverviewData } | AdminOverviewData>(
+          '/api/admin/overview'
+        ).catch(() => null),
+        apiRequest<{ services: ManagedServiceItem[] }>('/api/admin/services').catch(() => null),
+        apiRequest<{ reviews: ManagedReviewItem[] }>('/api/admin/reviews').catch(() => null),
+        apiRequest<{ enquiries: ClinicEnquiry[] }>('/api/admin/enquiries').catch(() => null),
+      ]);
+      if (ovRes) {
+        setOverview('overview' in ovRes ? ovRes.overview : ovRes);
+      }
+      if (svcRes) setServices(svcRes.services);
+      if (revRes) setReviews(revRes.reviews);
+      if (enqRes) {
+        setEnquiries(enqRes.enquiries);
+        const notesMap: Record<number, string> = {};
+        for (const item of enqRes.enquiries) {
+          notesMap[item.id] = item.admin_note || '';
+        }
+        setEnquiryDraftNotes(notesMap);
+      }
+    } catch {
+      // Handled per request
+    }
+  }, []);
+
   useEffect(() => {
     if (user?.role === 'admin') {
       void loadAppointments();
+      void loadClinicData();
     }
-  }, [user, loadAppointments]);
+  }, [user, loadAppointments, loadClinicData]);
 
   // Fetch live slot availability for On-the-Spot Booking Modal
   useEffect(() => {
     if (!bookModalOpen || !bookDate) return;
     let active = true;
     setLoadingBookSlots(true);
-    apiRequest<AvailabilityResponse>(
-      `/api/appointments/availability?date=${encodeURIComponent(bookDate)}`
-    )
-      .then((res) => {
+    Promise.all([
+      apiRequest<AvailabilityResponse>(
+        `/api/appointments/availability?date=${encodeURIComponent(bookDate)}`
+      ),
+      getFirestoreBookedSlots(bookDate),
+    ])
+      .then(([res, fbSlots]) => {
         if (!active) return;
-        setBookAvailability(res);
+        const merged: AvailabilityResponse = {
+          ...res,
+          bookedSlots: Array.from(new Set([...res.bookedSlots, ...fbSlots])),
+        };
+        setBookAvailability(merged);
         setBookTime((curr) =>
-          res.bookedSlots.includes(curr) || !res.isOpenDay ? '' : curr
+          merged.bookedSlots.includes(curr) || !merged.isOpenDay ? '' : curr
         );
       })
       .catch(() => {
@@ -248,7 +425,7 @@ export function AdminDashboardPage() {
     }
 
     if (!isClinicOpenDate(bookDate)) {
-      setBookError('Clinic is closed on Sundays. Please pick Monday–Saturday.');
+      setBookError('Clinic is closed on the selected date. Please pick an open day.');
       return;
     }
 
@@ -311,10 +488,17 @@ export function AdminDashboardPage() {
     setBusyId(appt.id);
     setBanner(null);
     try {
-      await apiRequest(`/api/admin/appointments/${appt.id}/complete`, {
-        method: 'PATCH',
-        body: JSON.stringify({}),
-      });
+      if (appt.id < 100000) {
+        await apiRequest(`/api/admin/appointments/${appt.id}/complete`, {
+          method: 'PATCH',
+          body: JSON.stringify({}),
+        });
+      }
+      if (appt.firestore_id) {
+        await updateFirestoreAppointmentByAdmin(appt.firestore_id, {
+          status: 'Completed',
+        }).catch(() => {});
+      }
       setBanner({
         type: 'success',
         text: `Marked ${appt.patient_name}'s appointment as Completed.`,
@@ -327,6 +511,285 @@ export function AdminDashboardPage() {
       });
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleAcceptAppointment(appt: AdminAppointment) {
+    setBusyId(appt.id);
+    setBanner(null);
+    try {
+      if (appt.id < 100000) {
+        await apiRequest(`/api/admin/appointments/${appt.id}/accept`, {
+          method: 'PATCH',
+          body: JSON.stringify({}),
+        });
+      }
+      if (appt.firestore_id) {
+        await updateFirestoreAppointmentByAdmin(appt.firestore_id, {
+          status: 'Confirmed',
+        }).catch(() => {});
+      }
+      setBanner({
+        type: 'success',
+        text: `Accepted and confirmed ${appt.patient_name}'s appointment.`,
+      });
+      await Promise.all([loadAppointments(), loadClinicData()]);
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Could not accept appointment.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRejectAppointment(appt: AdminAppointment) {
+    setBusyId(appt.id);
+    setBanner(null);
+    try {
+      if (appt.id < 100000) {
+        await apiRequest(`/api/admin/appointments/${appt.id}/reject`, {
+          method: 'PATCH',
+          body: JSON.stringify({ adminNote: 'Declined by clinic administrator' }),
+        });
+      }
+      if (appt.firestore_id) {
+        await updateFirestoreAppointmentByAdmin(appt.firestore_id, {
+          status: 'Rejected',
+          adminNote: 'Declined by clinic administrator',
+        }).catch(() => {});
+      }
+      setBanner({
+        type: 'success',
+        text: `Rejected ${appt.patient_name}'s appointment request.`,
+      });
+      await Promise.all([loadAppointments(), loadClinicData()]);
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Could not reject appointment.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSaveService(e: FormEvent) {
+    e.preventDefault();
+    setSvcSaving(true);
+    setBanner(null);
+    try {
+      if (editingService) {
+        await apiRequest(`/api/admin/services/${encodeURIComponent(editingService.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name: svcName,
+            durationMinutes: Number(svcDuration),
+            summary: svcSummary,
+            icon: svcIcon,
+          }),
+        });
+        setBanner({ type: 'success', text: `Updated service "${svcName}".` });
+      } else {
+        await apiRequest('/api/admin/services', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: svcName,
+            durationMinutes: Number(svcDuration),
+            summary: svcSummary,
+            icon: svcIcon,
+            isActive: true,
+          }),
+        });
+        setBanner({ type: 'success', text: `Added dental service "${svcName}".` });
+      }
+      setEditingService(null);
+      setSvcName('');
+      setSvcDuration(45);
+      setSvcSummary('');
+      setSvcIcon('shield');
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to save service.',
+      });
+    } finally {
+      setSvcSaving(false);
+    }
+  }
+
+  async function handleToggleServiceActive(svc: ManagedServiceItem) {
+    try {
+      await apiRequest(`/api/admin/services/${encodeURIComponent(svc.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !svc.isActive }),
+      });
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to update service status.',
+      });
+    }
+  }
+
+  async function handleDeleteService(svc: ManagedServiceItem) {
+    try {
+      await apiRequest(`/api/admin/services/${encodeURIComponent(svc.id)}`, {
+        method: 'DELETE',
+      });
+      setBanner({ type: 'success', text: `Removed service "${svc.name}".` });
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to delete service.',
+      });
+    }
+  }
+
+  async function handleSaveReview(e: FormEvent) {
+    e.preventDefault();
+    setRevSaving(true);
+    setBanner(null);
+    try {
+      if (editingReview) {
+        await apiRequest(`/api/admin/reviews/${encodeURIComponent(editingReview.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            patientName: revPatient,
+            treatment: revTreatment,
+            rating: Number(revRating),
+            quote: revQuote,
+            visitLabel: revVisitLabel,
+          }),
+        });
+        setBanner({ type: 'success', text: `Updated review from ${revPatient}.` });
+      } else {
+        await apiRequest('/api/admin/reviews', {
+          method: 'POST',
+          body: JSON.stringify({
+            patientName: revPatient,
+            treatment: revTreatment,
+            rating: Number(revRating),
+            quote: revQuote,
+            visitLabel: revVisitLabel,
+            published: true,
+          }),
+        });
+        setBanner({ type: 'success', text: `Added review from ${revPatient}.` });
+      }
+      setEditingReview(null);
+      setRevPatient('');
+      setRevTreatment('');
+      setRevRating(5);
+      setRevQuote('');
+      setRevVisitLabel('Verified visit');
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to save review.',
+      });
+    } finally {
+      setRevSaving(false);
+    }
+  }
+
+  async function handleToggleReviewPublished(rev: ManagedReviewItem) {
+    try {
+      await apiRequest(`/api/admin/reviews/${encodeURIComponent(rev.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ published: !rev.published }),
+      });
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to update review visibility.',
+      });
+    }
+  }
+
+  async function handleDeleteReview(rev: ManagedReviewItem) {
+    try {
+      await apiRequest(`/api/admin/reviews/${encodeURIComponent(rev.id)}`, {
+        method: 'DELETE',
+      });
+      setBanner({ type: 'success', text: `Deleted review from ${rev.patientName}.` });
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to delete review.',
+      });
+    }
+  }
+
+  async function handleUpdateEnquiry(enq: ClinicEnquiry, nextStatus: EnquiryStatus) {
+    try {
+      await apiRequest(`/api/admin/enquiries/${enq.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: nextStatus,
+          adminNote: enquiryDraftNotes[enq.id] ?? enq.admin_note ?? '',
+        }),
+      });
+      setBanner({
+        type: 'success',
+        text: `Enquiry from ${enq.name} marked as ${nextStatus}.`,
+      });
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to update enquiry.',
+      });
+    }
+  }
+
+  async function handleDeleteEnquiry(enq: ClinicEnquiry) {
+    try {
+      await apiRequest(`/api/admin/enquiries/${enq.id}`, { method: 'DELETE' });
+      setBanner({ type: 'success', text: `Deleted enquiry from ${enq.name}.` });
+      await loadClinicData();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to delete enquiry.',
+      });
+    }
+  }
+
+  async function handleAssignAdminClaim(e: FormEvent) {
+    e.preventDefault();
+    setClaimSaving(true);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ email: string; claims: { admin: boolean } }>(
+        '/api/admin/set-role',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            email: claimEmail.trim(),
+            makeAdmin: claimMakeAdmin,
+          }),
+        }
+      );
+      setBanner({
+        type: 'success',
+        text: `${res.email} custom claims updated: admin=${String(res.claims.admin)}.`,
+      });
+      setClaimEmail('');
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Could not assign custom claim.',
+      });
+    } finally {
+      setClaimSaving(false);
     }
   }
 
@@ -343,14 +806,26 @@ export function AdminDashboardPage() {
     setBusyId(rescheduleTarget.id);
     setBanner(null);
     try {
-      await apiRequest(`/api/admin/appointments/${rescheduleTarget.id}/reschedule`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          newDate,
-          newTime,
+      if (rescheduleTarget.id < 100000) {
+        await apiRequest(`/api/admin/appointments/${rescheduleTarget.id}/reschedule`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            newDate,
+            newTime,
+            adminNote: rescheduleNote,
+          }),
+        });
+      }
+      if (rescheduleTarget.firestore_id) {
+        await updateFirestoreAppointmentByAdmin(rescheduleTarget.firestore_id, {
+          status: 'Rescheduled',
+          appointmentDate: newDate,
+          appointmentTime: newTime,
+          previousDate: rescheduleTarget.appointment_date,
+          previousTime: rescheduleTarget.appointment_time,
           adminNote: rescheduleNote,
-        }),
-      });
+        }).catch(() => {});
+      }
       setBanner({
         type: 'success',
         text: `Rescheduled ${rescheduleTarget.patient_name} to ${formatReadableDate(newDate)} at ${newTime}.`,
@@ -373,10 +848,18 @@ export function AdminDashboardPage() {
     setBusyId(cancelTarget.id);
     setBanner(null);
     try {
-      await apiRequest(`/api/admin/appointments/${cancelTarget.id}/cancel`, {
-        method: 'PATCH',
-        body: JSON.stringify({ adminNote: cancelNote }),
-      });
+      if (cancelTarget.id < 100000) {
+        await apiRequest(`/api/admin/appointments/${cancelTarget.id}/cancel`, {
+          method: 'PATCH',
+          body: JSON.stringify({ adminNote: cancelNote }),
+        });
+      }
+      if (cancelTarget.firestore_id) {
+        await updateFirestoreAppointmentByAdmin(cancelTarget.firestore_id, {
+          status: 'Cancelled',
+          adminNote: cancelNote,
+        }).catch(() => {});
+      }
       setBanner({
         type: 'success',
         text: `Cancelled ${cancelTarget.patient_name}'s appointment.`,
@@ -401,11 +884,25 @@ export function AdminDashboardPage() {
 
   const statuses: Array<'All' | AppointmentStatus> = [
     'All',
+    'Pending',
     'Confirmed',
     'Rescheduled',
     'Completed',
     'Cancelled',
+    'Rejected',
   ];
+
+  const activeServiceOptions =
+    services.length > 0
+      ? services.filter((s) => s.isActive)
+      : clinicConfig.servicesSection.items;
+
+  const filteredEnquiries =
+    enquiryFilter === 'All'
+      ? enquiries
+      : enquiries.filter((e) => e.status === enquiryFilter);
+
+  const unreadEnquiryCount = enquiries.filter((e) => e.status === 'New').length;
 
   const todayIso = getTodayIso();
   const maxIso = getMaxBookingIso();
@@ -423,7 +920,7 @@ export function AdminDashboardPage() {
             className="hover-pop-nav flex min-w-0 items-center gap-3 rounded-lg py-1 pr-2"
           >
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#0D6E6E] font-display text-sm font-bold text-white">
-              LD
+              RD
             </span>
             <div className="min-w-0">
               <p className="truncate font-display text-sm font-semibold sm:text-base">
@@ -467,39 +964,61 @@ export function AdminDashboardPage() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-        {/* Summary Metrics */}
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
-            <p className="text-xs font-medium text-slate-500">Today&apos;s Active Visits</p>
-            <p className="mt-2 font-display text-3xl font-bold text-[#0F292E]">
-              {summary.today}
-            </p>
-          </div>
-          <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
-            <p className="text-xs font-medium text-slate-500">Confirmed Upcoming</p>
-            <p className="mt-2 font-display text-3xl font-bold text-emerald-700">
-              {summary.confirmed}
-            </p>
-          </div>
-          <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
-            <p className="text-xs font-medium text-slate-500">Rescheduled</p>
-            <p className="mt-2 font-display text-3xl font-bold text-amber-700">
-              {summary.rescheduled}
-            </p>
-          </div>
-          <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
-            <p className="text-xs font-medium text-slate-500">Completed</p>
-            <p className="mt-2 font-display text-3xl font-bold text-[#0D6E6E]">
-              {summary.completed}
-            </p>
-          </div>
-        </div>
+        {/* Dashboard Section Tabs */}
+        <nav
+          aria-label="Admin dashboard sections"
+          className="mb-6 flex flex-wrap gap-2 rounded-2xl border border-stone-200/90 bg-white p-2 shadow-xs"
+        >
+          {(
+            [
+              { id: 'overview', label: 'Overview', icon: Activity },
+              {
+                id: 'appointments',
+                label: `Appointments (${summary.total})`,
+                icon: CalendarCheck2,
+              },
+              {
+                id: 'services',
+                label: `Services (${services.length || clinicConfig.servicesSection.items.length})`,
+                icon: Sparkles,
+              },
+              {
+                id: 'reviews',
+                label: `Reviews (${reviews.length})`,
+                icon: Star,
+              },
+              {
+                id: 'enquiries',
+                label: `Enquiries${unreadEnquiryCount > 0 ? ` (${unreadEnquiryCount} new)` : ''}`,
+                icon: MessageSquare,
+              },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`hover-pop-btn inline-flex h-10 items-center gap-2 rounded-xl px-4 text-xs font-semibold sm:text-sm ${
+                  active
+                    ? 'bg-[#0D6E6E] text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-stone-100 hover:text-[#0F292E]'
+                }`}
+              >
+                <Icon className="h-4 w-4" aria-hidden="true" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
 
         {/* Feedback Banner */}
         {banner && (
           <div
             role={banner.type === 'error' ? 'alert' : 'status'}
-            className={`mt-6 flex items-center justify-between gap-3 rounded-2xl border px-5 py-3.5 text-sm ${
+            className={`mb-6 flex items-center justify-between gap-3 rounded-2xl border px-5 py-3.5 text-sm ${
               banner.type === 'success'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
                 : 'border-rose-200 bg-rose-50 text-rose-900'
@@ -522,6 +1041,205 @@ export function AdminDashboardPage() {
             </button>
           </div>
         )}
+
+        {activeTab === 'overview' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Registered Patients</p>
+                <p className="mt-2 font-display text-3xl font-bold text-[#0F292E]">
+                  {overview?.patients ?? 0}
+                </p>
+              </div>
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Active Dental Services</p>
+                <p className="mt-2 font-display text-3xl font-bold text-[#0D6E6E]">
+                  {overview?.services?.active ?? services.filter((s) => s.isActive).length}
+                </p>
+              </div>
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Published Reviews</p>
+                <p className="mt-2 font-display text-3xl font-bold text-amber-700">
+                  {overview?.reviews?.published ?? reviews.filter((r) => r.published).length}
+                </p>
+              </div>
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">New Enquiries</p>
+                <p className="mt-2 font-display text-3xl font-bold text-rose-700">
+                  {overview?.enquiries?.unread ?? unreadEnquiryCount}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid gap-6 lg:grid-cols-2">
+              <section className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-xs">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-display text-lg font-bold text-[#0F292E]">
+                    Recent Appointment Activity
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('appointments')}
+                    className="text-xs font-semibold text-[#0D6E6E] hover:underline"
+                  >
+                    Manage all →
+                  </button>
+                </div>
+                <div className="mt-4 space-y-3">
+                  {(overview?.recentAppointments ?? appointments.slice(0, 5)).map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-3 rounded-2xl border border-stone-100 bg-[#FAF9F6] px-4 py-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-[#0F292E]">
+                          {item.patient_name}
+                        </p>
+                        <p className="truncate text-xs text-slate-500">
+                          {item.service_name} · {formatReadableDate(item.appointment_date)} at{' '}
+                          {item.appointment_time}
+                        </p>
+                      </div>
+                      <StatusBadge status={item.status} />
+                    </div>
+                  ))}
+                  {(overview?.recentAppointments ?? appointments).length === 0 && (
+                    <p className="text-sm text-slate-500">No recent appointment activity.</p>
+                  )}
+                </div>
+              </section>
+
+              <section className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-xs">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-display text-lg font-bold text-[#0F292E]">
+                    Recent Website Enquiries
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('enquiries')}
+                    className="text-xs font-semibold text-[#0D6E6E] hover:underline"
+                  >
+                    View inbox →
+                  </button>
+                </div>
+                <div className="mt-4 space-y-3">
+                  {(overview?.recentEnquiries ?? enquiries.slice(0, 5)).map((enq) => (
+                    <div
+                      key={enq.id}
+                      className="rounded-2xl border border-stone-100 bg-[#FAF9F6] px-4 py-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-semibold text-[#0F292E]">{enq.name}</p>
+                        <span className="rounded-full bg-stone-200 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                          {enq.status}
+                        </span>
+                      </div>
+                      <p className="mt-1 line-clamp-2 text-xs text-slate-600">{enq.message}</p>
+                    </div>
+                  ))}
+                  {(overview?.recentEnquiries ?? enquiries).length === 0 && (
+                    <p className="text-sm text-slate-500">No website enquiries received yet.</p>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            <section className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-xs">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#E8F3F1] text-[#0D6E6E]">
+                    <Shield className="h-5 w-5" aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-[#0F292E]">
+                      Firebase Admin Custom Claims
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Backend Admin SDK status:{' '}
+                      <span className="font-semibold text-[#0F292E]">
+                        {overview?.firebaseAdminConfigured ? 'Connected' : 'Service account not configured'}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={handleAssignAdminClaim} className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+                <div className="flex-1">
+                  <label htmlFor="claim-email" className="mb-1 block text-xs font-medium text-[#0F292E]">
+                    Firebase User Email
+                  </label>
+                  <input
+                    id="claim-email"
+                    type="email"
+                    required
+                    value={claimEmail}
+                    onChange={(e) => setClaimEmail(e.target.value)}
+                    placeholder="doctor@clinic.com"
+                    className="h-10 w-full rounded-xl border border-stone-300 px-3 text-sm text-[#0F292E]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="claim-role" className="mb-1 block text-xs font-medium text-[#0F292E]">
+                    Role Action
+                  </label>
+                  <select
+                    id="claim-role"
+                    value={claimMakeAdmin ? 'admin' : 'patient'}
+                    onChange={(e) => setClaimMakeAdmin(e.target.value === 'admin')}
+                    className="h-10 rounded-xl border border-stone-300 bg-white px-3 text-sm text-[#0F292E]"
+                  >
+                    <option value="admin">Grant Admin Claim (admin: true)</option>
+                    <option value="patient">Revoke Admin Claim</option>
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  disabled={claimSaving}
+                  className="hover-pop-btn h-10 rounded-xl bg-[#0F292E] px-5 text-xs font-semibold text-white hover:bg-[#193b42] disabled:opacity-50"
+                >
+                  {claimSaving ? 'Updating...' : 'Update Claim'}
+                </button>
+              </form>
+            </section>
+          </div>
+        )}
+
+        {activeTab === 'appointments' && (
+          <>
+            {/* Summary Metrics */}
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Today&apos;s Active Visits</p>
+                <p className="mt-2 font-display text-3xl font-bold text-[#0F292E]">
+                  {summary.today}
+                </p>
+              </div>
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Pending Review</p>
+                <p className="mt-2 font-display text-3xl font-bold text-indigo-700">
+                  {summary.pending}
+                </p>
+              </div>
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Confirmed Upcoming</p>
+                <p className="mt-2 font-display text-3xl font-bold text-emerald-700">
+                  {summary.confirmed}
+                </p>
+              </div>
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Rescheduled</p>
+                <p className="mt-2 font-display text-3xl font-bold text-amber-700">
+                  {summary.rescheduled}
+                </p>
+              </div>
+              <div className="hover-pop-card rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs">
+                <p className="text-xs font-medium text-slate-500">Completed</p>
+                <p className="mt-2 font-display text-3xl font-bold text-[#0D6E6E]">
+                  {summary.completed}
+                </p>
+              </div>
+            </div>
 
         {/* Filters & Quick Search */}
         <section className="mt-6 rounded-3xl border border-stone-200/90 bg-white p-5 shadow-xs">
@@ -628,7 +1346,9 @@ export function AdminDashboardPage() {
                   <tbody className="divide-y divide-stone-100">
                     {appointments.map((appt) => {
                       const canManage =
-                        appt.status === 'Confirmed' || appt.status === 'Rescheduled';
+                        appt.status === 'Pending' ||
+                        appt.status === 'Confirmed' ||
+                        appt.status === 'Rescheduled';
 
                       return (
                         <tr key={appt.id} className="hover:bg-stone-50/60">
@@ -696,7 +1416,29 @@ export function AdminDashboardPage() {
 
                           <td className="px-6 py-4 text-right align-top">
                             {canManage ? (
-                              <div className="inline-flex items-center gap-2">
+                              <div className="inline-flex flex-wrap justify-end gap-2">
+                                {appt.status === 'Pending' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={busyId === appt.id}
+                                      onClick={() => handleAcceptAppointment(appt)}
+                                      className="hover-pop-btn inline-flex h-9 items-center gap-1 rounded-lg bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                                    >
+                                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Accept</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busyId === appt.id}
+                                      onClick={() => handleRejectAppointment(appt)}
+                                      className="hover-pop-btn inline-flex h-9 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                                    >
+                                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Reject</span>
+                                    </button>
+                                  </>
+                                )}
                                 <button
                                   type="button"
                                   disabled={busyId === appt.id}
@@ -803,12 +1545,34 @@ export function AdminDashboardPage() {
                       </div>
 
                       {canManage && (
-                        <div className="mt-4 grid grid-cols-3 gap-2">
+                        <div className="mt-4 flex flex-wrap gap-2">
+                          {appt.status === 'Pending' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busyId === appt.id}
+                                onClick={() => handleAcceptAppointment(appt)}
+                                className="hover-pop-btn flex h-10 flex-1 items-center justify-center gap-1 rounded-xl bg-emerald-700 px-3 text-xs font-semibold text-white"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                <span>Accept</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === appt.id}
+                                onClick={() => handleRejectAppointment(appt)}
+                                className="hover-pop-btn flex h-10 flex-1 items-center justify-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-800"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                                <span>Reject</span>
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
                             disabled={busyId === appt.id}
                             onClick={() => handleMarkComplete(appt)}
-                            className="hover-pop-btn flex h-10 items-center justify-center gap-1 rounded-xl bg-[#0D6E6E] text-xs font-semibold text-white"
+                            className="hover-pop-btn flex h-10 flex-1 items-center justify-center gap-1 rounded-xl bg-[#0D6E6E] px-3 text-xs font-semibold text-white"
                           >
                             <CheckCheck className="h-3.5 w-3.5" />
                             <span>Done</span>
@@ -817,7 +1581,7 @@ export function AdminDashboardPage() {
                             type="button"
                             disabled={busyId === appt.id}
                             onClick={() => openRescheduleModal(appt)}
-                            className="hover-pop-btn flex h-10 items-center justify-center gap-1 rounded-xl border border-stone-300 bg-white text-xs font-semibold text-[#0F292E]"
+                            className="hover-pop-btn flex h-10 flex-1 items-center justify-center gap-1 rounded-xl border border-stone-300 bg-white px-3 text-xs font-semibold text-[#0F292E]"
                           >
                             <CalendarClock className="h-3.5 w-3.5" />
                             <span>Reschedule</span>
@@ -829,7 +1593,7 @@ export function AdminDashboardPage() {
                               setCancelTarget(appt);
                               setCancelNote('');
                             }}
-                            className="hover-pop-btn flex h-10 items-center justify-center gap-1 rounded-xl border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-800"
+                            className="hover-pop-btn flex h-10 flex-1 items-center justify-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-800"
                           >
                             <XCircle className="h-3.5 w-3.5" />
                             <span>Cancel</span>
@@ -843,6 +1607,423 @@ export function AdminDashboardPage() {
             </>
           )}
         </section>
+          </>
+        )}
+
+        {activeTab === 'services' && (
+          <div className="grid gap-6 lg:grid-cols-12">
+            <section className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-xs lg:col-span-4">
+              <h2 className="font-display text-lg font-bold text-[#0F292E]">
+                {editingService ? 'Edit Dental Service' : 'Add Dental Service'}
+              </h2>
+              <form onSubmit={handleSaveService} className="mt-4 space-y-3.5">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#0F292E]">Service Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={svcName}
+                    onChange={(e) => setSvcName(e.target.value)}
+                    placeholder="e.g., Laser Gum Contouring"
+                    className="h-10 w-full rounded-xl border border-stone-300 px-3 text-sm"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#0F292E]">Duration (min)</label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={240}
+                      required
+                      value={svcDuration}
+                      onChange={(e) => setSvcDuration(Number(e.target.value))}
+                      className="h-10 w-full rounded-xl border border-stone-300 px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#0F292E]">Icon</label>
+                    <select
+                      value={svcIcon}
+                      onChange={(e) => setSvcIcon(e.target.value as ManagedServiceItem['icon'])}
+                      className="h-10 w-full rounded-xl border border-stone-300 bg-white px-2.5 text-sm"
+                    >
+                      <option value="shield">Shield</option>
+                      <option value="sparkles">Sparkles</option>
+                      <option value="scan">Scan</option>
+                      <option value="smile">Smile</option>
+                      <option value="heart">Heart</option>
+                      <option value="align">Align</option>
+                      <option value="layers">Layers</option>
+                      <option value="stethoscope">Stethoscope</option>
+                      <option value="zap">Zap</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#0F292E]">Summary</label>
+                  <textarea
+                    rows={3}
+                    required
+                    value={svcSummary}
+                    onChange={(e) => setSvcSummary(e.target.value)}
+                    placeholder="Brief treatment description shown on website..."
+                    className="w-full rounded-xl border border-stone-300 p-3 text-sm"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  {editingService && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingService(null);
+                        setSvcName('');
+                        setSvcDuration(45);
+                        setSvcSummary('');
+                        setSvcIcon('shield');
+                      }}
+                      className="h-10 rounded-xl border border-stone-300 px-4 text-xs font-semibold text-slate-600"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={svcSaving}
+                    className="hover-pop-btn h-10 flex-1 rounded-xl bg-[#0D6E6E] px-4 text-xs font-semibold text-white hover:bg-[#095252]"
+                  >
+                    {svcSaving ? 'Saving...' : editingService ? 'Save Changes' : 'Add Service'}
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="space-y-3 lg:col-span-8">
+              {services.map((svc) => (
+                <article
+                  key={svc.id}
+                  className="flex flex-col justify-between gap-3 rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-display text-base font-semibold text-[#0F292E]">
+                        {svc.name}
+                      </h3>
+                      <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                        {svc.durationMinutes} min
+                      </span>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                          svc.isActive
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-stone-200 text-slate-600'
+                        }`}
+                      >
+                        {svc.isActive ? 'Visible' : 'Hidden'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-600">{svc.summary}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleServiceActive(svc)}
+                      title={svc.isActive ? 'Hide from public site' : 'Show on public site'}
+                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-stone-200 px-3 text-xs font-medium text-slate-700 hover:bg-stone-50"
+                    >
+                      {svc.isActive ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      <span>{svc.isActive ? 'Hide' : 'Publish'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingService(svc);
+                        setSvcName(svc.name);
+                        setSvcDuration(svc.durationMinutes);
+                        setSvcSummary(svc.summary);
+                        setSvcIcon(svc.icon);
+                      }}
+                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-stone-200 px-3 text-xs font-medium text-[#0F292E] hover:bg-stone-50"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      <span>Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteService(svc)}
+                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </section>
+          </div>
+        )}
+
+        {activeTab === 'reviews' && (
+          <div className="grid gap-6 lg:grid-cols-12">
+            <section className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-xs lg:col-span-4">
+              <h2 className="font-display text-lg font-bold text-[#0F292E]">
+                {editingReview ? 'Edit Patient Review' : 'Add Patient Review'}
+              </h2>
+              <form onSubmit={handleSaveReview} className="mt-4 space-y-3.5">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#0F292E]">Patient Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={revPatient}
+                    onChange={(e) => setRevPatient(e.target.value)}
+                    placeholder="e.g., S. Mohanty"
+                    className="h-10 w-full rounded-xl border border-stone-300 px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#0F292E]">Treatment</label>
+                  <input
+                    type="text"
+                    required
+                    value={revTreatment}
+                    onChange={(e) => setRevTreatment(e.target.value)}
+                    placeholder="e.g., Root Canal & Crown"
+                    className="h-10 w-full rounded-xl border border-stone-300 px-3 text-sm"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#0F292E]">Rating</label>
+                    <select
+                      value={revRating}
+                      onChange={(e) => setRevRating(Number(e.target.value))}
+                      className="h-10 w-full rounded-xl border border-stone-300 bg-white px-2.5 text-sm"
+                    >
+                      {[5, 4, 3, 2, 1].map((n) => (
+                        <option key={n} value={n}>
+                          {n} Stars
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#0F292E]">Visit Label</label>
+                    <input
+                      type="text"
+                      required
+                      value={revVisitLabel}
+                      onChange={(e) => setRevVisitLabel(e.target.value)}
+                      className="h-10 w-full rounded-xl border border-stone-300 px-3 text-sm"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#0F292E]">Testimonial</label>
+                  <textarea
+                    rows={3}
+                    required
+                    value={revQuote}
+                    onChange={(e) => setRevQuote(e.target.value)}
+                    placeholder="Patient feedback quote..."
+                    className="w-full rounded-xl border border-stone-300 p-3 text-sm"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  {editingReview && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingReview(null);
+                        setRevPatient('');
+                        setRevTreatment('');
+                        setRevRating(5);
+                        setRevQuote('');
+                        setRevVisitLabel('Verified visit');
+                      }}
+                      className="h-10 rounded-xl border border-stone-300 px-4 text-xs font-semibold text-slate-600"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={revSaving}
+                    className="hover-pop-btn h-10 flex-1 rounded-xl bg-[#0D6E6E] px-4 text-xs font-semibold text-white hover:bg-[#095252]"
+                  >
+                    {revSaving ? 'Saving...' : editingReview ? 'Save Review' : 'Add Review'}
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="space-y-3 lg:col-span-8">
+              {reviews.map((rev) => (
+                <article
+                  key={rev.id}
+                  className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-display text-base font-semibold text-[#0F292E]">
+                          {rev.patientName}
+                        </p>
+                        <span className="text-xs text-slate-500">· {rev.treatment}</span>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                            rev.published
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-stone-200 text-slate-600'
+                          }`}
+                        >
+                          {rev.published ? 'Published' : 'Hidden'}
+                        </span>
+                      </div>
+                      <p className="mt-2 text-xs leading-relaxed text-slate-600">“{rev.quote}”</p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleReviewPublished(rev)}
+                        className="inline-flex h-9 items-center gap-1 rounded-lg border border-stone-200 px-3 text-xs font-medium text-slate-700 hover:bg-stone-50"
+                      >
+                        {rev.published ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        <span>{rev.published ? 'Hide' : 'Publish'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingReview(rev);
+                          setRevPatient(rev.patientName);
+                          setRevTreatment(rev.treatment);
+                          setRevRating(rev.rating);
+                          setRevQuote(rev.quote);
+                          setRevVisitLabel(rev.visitLabel);
+                        }}
+                        className="inline-flex h-9 items-center gap-1 rounded-lg border border-stone-200 px-3 text-xs font-medium text-[#0F292E] hover:bg-stone-50"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteReview(rev)}
+                        className="inline-flex h-9 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </section>
+          </div>
+        )}
+
+        {activeTab === 'enquiries' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200/90 bg-white p-4 shadow-xs">
+              <div className="flex flex-wrap gap-1.5">
+                {(['All', 'New', 'Contacted', 'Resolved'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setEnquiryFilter(st)}
+                    className={`h-9 rounded-full px-3.5 text-xs font-semibold ${
+                      enquiryFilter === st
+                        ? 'bg-[#0D6E6E] text-white'
+                        : 'border border-stone-200 bg-white text-slate-600 hover:bg-stone-50'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs text-slate-500">
+                Showing {filteredEnquiries.length} of {enquiries.length} enquiries
+              </p>
+            </div>
+
+            {filteredEnquiries.length === 0 ? (
+              <div className="rounded-3xl border border-stone-200 bg-white p-12 text-center text-sm text-slate-500">
+                No enquiries match this filter.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {filteredEnquiries.map((enq) => (
+                  <article
+                    key={enq.id}
+                    className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-xs"
+                  >
+                    <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-display text-base font-semibold text-[#0F292E]">
+                            {enq.name}
+                          </h3>
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                              enq.status === 'New'
+                                ? 'bg-amber-50 text-amber-800'
+                                : enq.status === 'Contacted'
+                                ? 'bg-sky-50 text-sky-800'
+                                : 'bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {enq.status}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-4 text-xs text-slate-500">
+                          {enq.phone && <span>Phone: {enq.phone}</span>}
+                          {enq.email && <span>Email: {enq.email}</span>}
+                        </div>
+                        <p className="mt-2.5 text-sm text-slate-700">{enq.message}</p>
+                        <div className="mt-3">
+                          <input
+                            type="text"
+                            value={enquiryDraftNotes[enq.id] ?? ''}
+                            onChange={(e) =>
+                              setEnquiryDraftNotes((prev) => ({
+                                ...prev,
+                                [enq.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Add internal clinic follow-up note..."
+                            className="h-9 w-full max-w-md rounded-xl border border-stone-200 px-3 text-xs text-[#0F292E]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateEnquiry(enq, 'Contacted')}
+                          className="h-9 rounded-lg border border-stone-300 bg-white px-3 text-xs font-semibold text-[#0F292E] hover:bg-stone-50"
+                        >
+                          Mark Contacted
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateEnquiry(enq, 'Resolved')}
+                          className="h-9 rounded-lg bg-[#0D6E6E] px-3 text-xs font-semibold text-white hover:bg-[#095252]"
+                        >
+                          Resolve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteEnquiry(enq)}
+                          className="inline-flex h-9 items-center rounded-lg border border-rose-200 bg-rose-50 px-2.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </main>
 
       {/* ON-THE-SPOT WALK-IN / CLINIC BOOKING MODAL (Desktop) / SLIDE-UP SHEET (Mobile) */}
@@ -1102,7 +2283,7 @@ export function AdminDashboardPage() {
                       <option value="general-consultation">
                         General Consultation (30 min)
                       </option>
-                      {clinicConfig.servicesSection.items.map((svc) => (
+                      {activeServiceOptions.map((svc) => (
                         <option key={svc.id} value={svc.id}>
                           {svc.name} ({svc.durationMinutes} min)
                         </option>
@@ -1143,7 +2324,7 @@ export function AdminDashboardPage() {
 
                   {!isBookOpenDay ? (
                     <p className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-                      Clinic is closed on Sundays. Please choose Monday–Saturday.
+                      Clinic is closed on the selected date. Please choose an open day.
                     </p>
                   ) : (
                     <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
@@ -1269,7 +2450,7 @@ export function AdminDashboardPage() {
                 />
                 {!isRescheduleOpenDay && (
                   <p className="mt-1 text-xs text-amber-700">
-                    Clinic is closed on Sundays.
+                    Clinic is closed on the selected date.
                   </p>
                 )}
               </div>

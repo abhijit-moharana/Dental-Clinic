@@ -4,7 +4,13 @@ import { AlertCircle, ArrowLeft, CheckCircle2, Lock, Mail, Phone, User } from 'l
 import { clinicConfig } from '@shared/clinicConfig';
 import { ClinicHeader } from '@/components/ClinicHeader';
 import { useAuth } from '@/context/AuthContext';
-import { ApiError, apiRequest } from '@/lib/api';
+import { apiRequest } from '@/lib/api';
+import {
+  loginPatientWithFirebase,
+  loginPatientWithGoogle,
+  mapFirebaseError,
+  registerPatientWithFirebase,
+} from '@/lib/firebaseService';
 import type { AuthUser } from '@/types/clinic';
 
 export function PatientAuthPage() {
@@ -37,19 +43,45 @@ export function PatientAuthPage() {
     setError(null);
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ user: AuthUser }>('/api/auth/patient/login', {
-        method: 'POST',
-        body: JSON.stringify({
+      let signedInUser: AuthUser | null = null;
+
+      try {
+        signedInUser = await loginPatientWithFirebase({
           identifier,
           password: loginPassword,
-        }),
-      });
-      setUser(res.user);
+        });
+        // Best-effort backend session sync if server is running
+        const backendRes = await apiRequest<{ user: AuthUser }>(
+          '/api/auth/patient/login',
+          {
+            method: 'POST',
+            body: JSON.stringify({ identifier, password: loginPassword }),
+          }
+        ).catch(() => null);
+        if (backendRes?.user) {
+          signedInUser = { ...signedInUser, id: backendRes.user.id };
+        }
+      } catch (fbErr) {
+        // Fallback to local backend account (e.g., seeded demo patient)
+        const backendRes = await apiRequest<{ user: AuthUser }>(
+          '/api/auth/patient/login',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              identifier,
+              password: loginPassword,
+            }),
+          }
+        ).catch(() => {
+          throw fbErr;
+        });
+        signedInUser = backendRes.user;
+      }
+
+      setUser(signedInUser);
       navigate(redirectTarget, { replace: true });
     } catch (err) {
-      setError(
-        err instanceof ApiError ? err.message : 'Unable to sign in right now.'
-      );
+      setError(mapFirebaseError(err));
     } finally {
       setSubmitting(false);
     }
@@ -60,21 +92,49 @@ export function PatientAuthPage() {
     setError(null);
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ user: AuthUser }>('/api/auth/patient/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          fullName,
-          email,
-          phone,
-          password: registerPassword,
-        }),
+      let createdUser = await registerPatientWithFirebase({
+        fullName,
+        email,
+        phone,
+        password: registerPassword,
       });
-      setUser(res.user);
+
+      // Best-effort sync to Express backend so dentist SQLite dashboard stays synced
+      const backendRes = await apiRequest<{ user: AuthUser }>(
+        '/api/auth/patient/register',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName,
+            email,
+            phone,
+            password: registerPassword,
+          }),
+        }
+      ).catch(() => null);
+
+      if (backendRes?.user) {
+        createdUser = { ...createdUser, id: backendRes.user.id };
+      }
+
+      setUser(createdUser);
       navigate(redirectTarget, { replace: true });
     } catch (err) {
-      setError(
-        err instanceof ApiError ? err.message : 'Unable to create account right now.'
-      );
+      setError(mapFirebaseError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleGoogleAuth() {
+    setError(null);
+    setSubmitting(true);
+    try {
+      const googleUser = await loginPatientWithGoogle();
+      setUser(googleUser);
+      navigate(redirectTarget, { replace: true });
+    } catch (err) {
+      setError(mapFirebaseError(err));
     } finally {
       setSubmitting(false);
     }
@@ -361,6 +421,43 @@ export function PatientAuthPage() {
               </button>
             </form>
           )}
+
+          {/* Google Sign-In Divider & Button */}
+          <div className="mt-5">
+            <div className="relative flex items-center py-2">
+              <div className="flex-grow border-t border-stone-200" />
+              <span className="mx-3 shrink-0 text-xs font-medium text-slate-400">
+                or continue with
+              </span>
+              <div className="flex-grow border-t border-stone-200" />
+            </div>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleGoogleAuth}
+              className="hover-pop-btn mt-2 flex h-11 w-full items-center justify-center gap-2.5 rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-[#0F292E] hover:bg-stone-50 disabled:opacity-60"
+            >
+              <svg viewBox="0 0 24 24" className="h-4 w-4" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                />
+              </svg>
+              <span>Continue with Google</span>
+            </button>
+          </div>
 
           <div className="mt-6 border-t border-stone-100 pt-4 text-center text-xs text-slate-500">
             Are you the clinic dentist?{' '}

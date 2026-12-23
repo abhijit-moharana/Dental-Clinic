@@ -43,7 +43,7 @@ function isValidClinicDate(dateStr: string): {
 
   const dayOfWeek = parsed.getDay();
   if (!clinicConfig.booking.openDaysOfWeek.includes(dayOfWeek)) {
-    return { valid: false, reason: 'The clinic is closed on Sundays.' };
+    return { valid: false, reason: 'The clinic is closed on the selected date.' };
   }
 
   return { valid: true };
@@ -66,7 +66,7 @@ appointmentRouter.get('/availability', (req, res) => {
     .prepare(
       `SELECT appointment_time FROM appointments
        WHERE appointment_date = ?
-         AND status IN ('Confirmed', 'Rescheduled')
+         AND status IN ('Pending', 'Confirmed', 'Rescheduled')
          AND id != ?`
     )
     .all(dateStr, Number.isFinite(excludeId) ? excludeId : 0) as Array<{
@@ -111,7 +111,13 @@ appointmentRouter.post('/', requireAuth('patient'), (req: AuthenticatedRequest, 
   }
 
   const { serviceId, appointmentDate, appointmentTime, notes } = parsed.data;
-  const service = clinicConfig.servicesSection.items.find((s) => s.id === serviceId);
+  const dbService = db
+    .prepare('SELECT id, name FROM services WHERE id = ? AND is_active = 1')
+    .get(serviceId) as { id: string; name: string } | undefined;
+  const configService = clinicConfig.servicesSection.items.find(
+    (s) => s.id === serviceId
+  );
+  const service = dbService || configService;
   if (!service) {
     res.status(400).json({ error: 'Selected dental service is not recognized.' });
     return;
@@ -132,7 +138,7 @@ appointmentRouter.post('/', requireAuth('patient'), (req: AuthenticatedRequest, 
     .prepare(
       `SELECT id FROM appointments
        WHERE appointment_date = ? AND appointment_time = ?
-         AND status IN ('Confirmed', 'Rescheduled')`
+         AND status IN ('Pending', 'Confirmed', 'Rescheduled')`
     )
     .get(appointmentDate, appointmentTime);
 
@@ -195,7 +201,11 @@ appointmentRouter.patch(
       return;
     }
 
-    if (appt.status === 'Completed' || appt.status === 'Cancelled') {
+    if (
+      appt.status === 'Completed' ||
+      appt.status === 'Cancelled' ||
+      appt.status === 'Rejected'
+    ) {
       res.status(400).json({
         error: `Cannot cancel an appointment that is already ${appt.status.toLowerCase()}.`,
       });

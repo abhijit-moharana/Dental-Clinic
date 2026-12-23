@@ -6,13 +6,18 @@ import { hashPassword } from './auth.js';
 import { getNextOpenDate, normalizeEmail, normalizePhone } from './utils/normalize.js';
 
 export type AppointmentStatus =
+  | 'Pending'
   | 'Confirmed'
   | 'Rescheduled'
   | 'Completed'
-  | 'Cancelled';
+  | 'Cancelled'
+  | 'Rejected';
+
+export type EnquiryStatus = 'New' | 'Contacted' | 'Resolved';
 
 export interface DbUser {
   id: number;
+  firebase_uid: string | null;
   role: 'patient' | 'admin';
   full_name: string;
   email: string | null;
@@ -41,6 +46,40 @@ export interface DbAppointment {
   updated_at: string;
 }
 
+export interface DbService {
+  id: string;
+  name: string;
+  duration_minutes: number;
+  summary: string;
+  icon: string;
+  is_active: number;
+  sort_order: number;
+  updated_at: string;
+}
+
+export interface DbReview {
+  id: string;
+  patient_name: string;
+  treatment: string;
+  rating: number;
+  quote: string;
+  visit_label: string;
+  published: number;
+  created_at: string;
+}
+
+export interface DbEnquiry {
+  id: number;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  message: string;
+  status: EnquiryStatus;
+  admin_note: string;
+  created_at: string;
+  updated_at: string;
+}
+
 const dataDir = path.resolve(process.cwd(), 'server', 'data');
 fs.mkdirSync(dataDir, { recursive: true });
 const dbPath = path.join(dataDir, 'clinic.db');
@@ -53,6 +92,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    firebase_uid TEXT UNIQUE,
     role TEXT NOT NULL CHECK(role IN ('patient', 'admin')),
     full_name TEXT NOT NULL,
     email TEXT UNIQUE,
@@ -70,7 +110,8 @@ db.exec(`
     appointment_date TEXT NOT NULL,
     appointment_time TEXT NOT NULL,
     notes TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL CHECK(status IN ('Confirmed', 'Rescheduled', 'Completed', 'Cancelled')),
+    status TEXT NOT NULL CHECK(status IN ('Pending', 'Confirmed', 'Rescheduled', 'Completed', 'Cancelled', 'Rejected')),
+    booking_source TEXT NOT NULL DEFAULT 'online',
     previous_date TEXT,
     previous_time TEXT,
     admin_note TEXT NOT NULL DEFAULT '',
@@ -78,12 +119,48 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_active_appointment_slot
-    ON appointments(appointment_date, appointment_time)
-    WHERE status IN ('Confirmed', 'Rescheduled');
+  CREATE TABLE IF NOT EXISTS services (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL DEFAULT 45,
+    summary TEXT NOT NULL,
+    icon TEXT NOT NULL DEFAULT 'shield',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS reviews (
+    id TEXT PRIMARY KEY,
+    patient_name TEXT NOT NULL,
+    treatment TEXT NOT NULL,
+    rating INTEGER NOT NULL DEFAULT 5 CHECK(rating BETWEEN 1 AND 5),
+    quote TEXT NOT NULL,
+    visit_label TEXT NOT NULL DEFAULT 'Recently',
+    published INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS enquiries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    email TEXT,
+    phone TEXT,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'New' CHECK(status IN ('New', 'Contacted', 'Resolved')),
+    admin_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
-// Safe additive migration for existing databases created before booking_source
+// Safe migrations for pre-existing local SQLite databases
+const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+if (!userCols.some((c) => c.name === 'firebase_uid')) {
+  db.exec('ALTER TABLE users ADD COLUMN firebase_uid TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid) WHERE firebase_uid IS NOT NULL');
+}
+
 const appointmentCols = db
   .prepare('PRAGMA table_info(appointments)')
   .all() as Array<{ name: string }>;
@@ -93,7 +170,85 @@ if (!appointmentCols.some((c) => c.name === 'booking_source')) {
   );
 }
 
+const apptMaster = db
+  .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'appointments'`)
+  .get() as { sql: string } | undefined;
+
+if (apptMaster?.sql && !apptMaster.sql.includes("'Rejected'")) {
+  db.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN TRANSACTION;
+    CREATE TABLE appointments_v2 (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      service_id TEXT NOT NULL,
+      service_name TEXT NOT NULL,
+      appointment_date TEXT NOT NULL,
+      appointment_time TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK(status IN ('Pending', 'Confirmed', 'Rescheduled', 'Completed', 'Cancelled', 'Rejected')),
+      booking_source TEXT NOT NULL DEFAULT 'online',
+      previous_date TEXT,
+      previous_time TEXT,
+      admin_note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    INSERT INTO appointments_v2 (
+      id, patient_id, service_id, service_name, appointment_date, appointment_time,
+      notes, status, booking_source, previous_date, previous_time, admin_note, created_at, updated_at
+    )
+    SELECT
+      id, patient_id, service_id, service_name, appointment_date, appointment_time,
+      notes, status, booking_source, previous_date, previous_time, admin_note, created_at, updated_at
+    FROM appointments;
+    DROP TABLE appointments;
+    ALTER TABLE appointments_v2 RENAME TO appointments;
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
+db.exec(`
+  DROP INDEX IF EXISTS idx_active_appointment_slot;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_active_appointment_slot
+    ON appointments(appointment_date, appointment_time)
+    WHERE status IN ('Pending', 'Confirmed', 'Rescheduled');
+`);
+
+export function seedServicesAndReviewsIfEmpty(): void {
+  const svcCount = (
+    db.prepare('SELECT COUNT(*) AS count FROM services').get() as { count: number }
+  ).count;
+
+  if (svcCount === 0) {
+    const insertService = db.prepare(`
+      INSERT INTO services (id, name, duration_minutes, summary, icon, is_active, sort_order)
+      VALUES (?, ?, ?, ?, ?, 1, ?)
+    `);
+    clinicConfig.servicesSection.items.forEach((svc, idx) => {
+      insertService.run(svc.id, svc.name, svc.durationMinutes, svc.summary, svc.icon, idx);
+    });
+  }
+
+  const revCount = (
+    db.prepare('SELECT COUNT(*) AS count FROM reviews').get() as { count: number }
+  ).count;
+
+  if (revCount === 0) {
+    const insertReview = db.prepare(`
+      INSERT INTO reviews (id, patient_name, treatment, rating, quote, visit_label, published)
+      VALUES (?, ?, ?, ?, ?, ?, 1)
+    `);
+    clinicConfig.reviewsSection.items.forEach((rev) => {
+      insertReview.run(rev.id, rev.patientName, rev.treatment, rev.rating, rev.quote, rev.visitLabel);
+    });
+  }
+}
+
 export function seedDatabaseIfEmpty(): void {
+  seedServicesAndReviewsIfEmpty();
+
   const row = db.prepare('SELECT COUNT(*) AS count FROM users').get() as {
     count: number;
   };
@@ -113,16 +268,6 @@ export function seedDatabaseIfEmpty(): void {
 
   const openDays = clinicConfig.booking.openDaysOfWeek;
   const now = new Date();
-
-  const adminPass = hashPassword('DentistAdmin123!');
-  insertUser.run(
-    'admin',
-    clinicConfig.dentist.name,
-    'admin@luminadental.com',
-    '(512) 555-0148',
-    '5125550148',
-    adminPass
-  );
 
   const demoPhone = normalizePhone('5550192834');
   const patientPass = hashPassword('Patient123!');
@@ -158,27 +303,14 @@ export function seedDatabaseIfEmpty(): void {
   );
   const danielId = Number(danielRes.lastInsertRowid);
 
-  const hannahPhone = normalizePhone('5550164402');
-  const hannahRes = insertUser.run(
-    'patient',
-    'Hannah Kowalski',
-    normalizeEmail('hannah.k@example.com'),
-    hannahPhone.display,
-    hannahPhone.normalized,
-    hashPassword('HannahDemo123!')
-  );
-  const hannahId = Number(hannahRes.lastInsertRowid);
-
   const todayOpen = getNextOpenDate(now, 0, openDays);
   const plusOneOpen = getNextOpenDate(now, 1, openDays);
   const plusTwoOpen = getNextOpenDate(now, 2, openDays);
   const plusFourOpen = getNextOpenDate(now, 4, openDays);
-  const minusThreeOpen = getNextOpenDate(now, -3, openDays);
   const minusTenOpen = getNextOpenDate(now, -10, openDays);
 
   const services = clinicConfig.servicesSection.items;
 
-  // Demo patient (Alex Rivera): 1 Confirmed, 1 Rescheduled, 1 Completed
   insertAppointment.run(
     demoPatientId,
     services[0].id,
@@ -197,12 +329,12 @@ export function seedDatabaseIfEmpty(): void {
     services[1].id,
     services[1].name,
     plusFourOpen,
-    '02:45 PM',
-    'Interested in sensitivity-free whitening before upcoming wedding.',
+    '02:30 PM',
+    'Interested in sensitivity-free whitening.',
     'Rescheduled',
     plusOneOpen,
-    '04:15 PM',
-    'Rescheduled by Dr. Vance to allow an extended shade-matching consult.'
+    '04:00 PM',
+    'Rescheduled by clinic for an extended consultation.'
   );
 
   insertAppointment.run(
@@ -210,22 +342,21 @@ export function seedDatabaseIfEmpty(): void {
     services[3].id,
     services[3].name,
     minusTenOpen,
-    '09:45 AM',
-    'Small composite touch-up on upper premolar.',
+    '09:30 AM',
+    'Alignment checkup.',
     'Completed',
     null,
     null,
-    'Procedure completed smoothly with zero sensitivity.'
+    'Visit completed smoothly.'
   );
 
-  // Other patients for realistic Dentist/Admin dashboard
   insertAppointment.run(
     mayaId,
     services[0].id,
     services[0].name,
     todayOpen,
-    '11:15 AM',
-    'First visit to studio; prefers quiet room explanation.',
+    '11:30 AM',
+    'First visit to clinic.',
     'Confirmed',
     null,
     null,
@@ -237,38 +368,12 @@ export function seedDatabaseIfEmpty(): void {
     services[2].id,
     services[2].name,
     plusOneOpen,
-    '02:00 PM',
-    '3D aligner scan consultation.',
-    'Confirmed',
+    '02:30 PM',
+    'Dental implant consultation.',
+    'Pending',
     null,
     null,
     ''
-  );
-
-  insertAppointment.run(
-    hannahId,
-    services[5].id,
-    services[5].name,
-    todayOpen,
-    '03:30 PM',
-    'Minor chipped edge on front incisor.',
-    'Confirmed',
-    null,
-    null,
-    ''
-  );
-
-  insertAppointment.run(
-    hannahId,
-    services[0].id,
-    services[0].name,
-    minusThreeOpen,
-    '12:00 PM',
-    'Needed to travel out of town.',
-    'Cancelled',
-    null,
-    null,
-    'Cancelled by patient ahead of schedule.'
   );
 }
 

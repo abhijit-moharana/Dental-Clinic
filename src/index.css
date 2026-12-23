@@ -16,6 +16,14 @@
     font-family: var(--font-display);
   }
 
+  .font-hero-serif {
+    font-family: 'Lora', Georgia, Cambria, 'Times New Roman', serif;
+  }
+
+  .font-hero-sans {
+    font-family: 'DM Sans', var(--font-sans);
+  }
+
   :focus-visible {
     outline: 2px solid #0D6E6E;
     outline-offset: 2px;

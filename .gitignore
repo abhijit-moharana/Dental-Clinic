@@ -1,6 +1,9 @@
 node_modules/
 dist/
 server/data/
+server/serviceAccountKey.json
+*serviceAccount*.json
 .env
 .env.*
+!.env.example
 *.log

@@ -1,10 +1,13 @@
 import {
   HeartHandshake,
+  Layers,
   ScanLine,
   ShieldCheck,
   Smile,
   Sparkles,
   Spline,
+  Stethoscope,
+  Zap,
 } from 'lucide-react';
 import type { ServiceIconName } from '@shared/clinicConfig';
 
@@ -26,6 +29,12 @@ export function ServiceIcon({
       return <Spline className={className} aria-hidden="true" />;
     case 'heart':
       return <HeartHandshake className={className} aria-hidden="true" />;
+    case 'layers':
+      return <Layers className={className} aria-hidden="true" />;
+    case 'stethoscope':
+      return <Stethoscope className={className} aria-hidden="true" />;
+    case 'zap':
+      return <Zap className={className} aria-hidden="true" />;
     case 'smile':
     default:
       return <Smile className={className} aria-hidden="true" />;

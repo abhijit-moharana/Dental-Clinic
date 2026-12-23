@@ -11,12 +11,19 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { clinicConfig } from '@shared/clinicConfig';
+import { clinicConfig, type DentalService, type ServiceIconName } from '@shared/clinicConfig';
 import { ClinicHeader } from '@/components/ClinicHeader';
 import { ServiceIcon } from '@/components/ServiceIcon';
 import { StatusBadge } from '@/components/StatusBadge';
 import { useAuth } from '@/context/AuthContext';
 import { ApiError, apiRequest } from '@/lib/api';
+import {
+  cancelFirestoreAppointment,
+  createFirestoreAppointment,
+  getFirestoreAppointmentsForPatient,
+  getFirestoreBookedSlots,
+  mapFirebaseError,
+} from '@/lib/firebaseService';
 import {
   formatReadableDate,
   getDefaultOpenDateIso,
@@ -24,12 +31,16 @@ import {
   getTodayIso,
   isClinicOpenDate,
 } from '@/lib/dateUtils';
-import type { AvailabilityResponse, PatientAppointment } from '@/types/clinic';
+import type { AvailabilityResponse, ManagedServiceItem, PatientAppointment } from '@/types/clinic';
 
 export function PatientPortalPage() {
   const { user, loading } = useAuth();
   const [searchParams] = useSearchParams();
   const initialServiceParam = searchParams.get('service');
+
+  const [servicesList, setServicesList] = useState<DentalService[]>(
+    clinicConfig.servicesSection.items
+  );
 
   const validInitialService = clinicConfig.servicesSection.items.some(
     (s) => s.id === initialServiceParam
@@ -41,6 +52,29 @@ export function PatientPortalPage() {
 
   // Booking form state
   const [serviceId, setServiceId] = useState(validInitialService);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ services: ManagedServiceItem[] }>('/api/services')
+      .then((res) => {
+        if (!active || !Array.isArray(res.services) || res.services.length === 0) return;
+        const mapped: DentalService[] = res.services.map((s) => ({
+          id: s.id,
+          name: s.name,
+          durationMinutes: s.durationMinutes,
+          summary: s.summary,
+          icon: (s.icon || 'shield') as ServiceIconName,
+        }));
+        setServicesList(mapped);
+        if (initialServiceParam && mapped.some((s) => s.id === initialServiceParam)) {
+          setServiceId(initialServiceParam);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [initialServiceParam]);
   const [appointmentDate, setAppointmentDate] = useState(getDefaultOpenDateIso);
   const [appointmentTime, setAppointmentTime] = useState('');
   const [notes, setNotes] = useState('');
@@ -62,29 +96,68 @@ export function PatientPortalPage() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const fetchMyAppointments = useCallback(async () => {
+    if (!user) return;
     setLoadingAppts(true);
     try {
-      const res = await apiRequest<{ appointments: PatientAppointment[] }>(
-        '/api/appointments/my'
+      const [backendRes, firestoreList] = await Promise.all([
+        user.id > 0
+          ? apiRequest<{ appointments: PatientAppointment[] }>(
+              '/api/appointments/my'
+            ).catch(() => ({ appointments: [] as PatientAppointment[] }))
+          : Promise.resolve({ appointments: [] as PatientAppointment[] }),
+        getFirestoreAppointmentsForPatient(user).catch(
+          () => [] as PatientAppointment[]
+        ),
+      ]);
+
+      const merged = new Map<string, PatientAppointment>();
+      for (const appt of backendRes.appointments) {
+        const key = `${appt.appointment_date}|${appt.appointment_time}|${appt.service_id}`;
+        merged.set(key, appt);
+      }
+      for (const fbAppt of firestoreList) {
+        const key = `${fbAppt.appointment_date}|${fbAppt.appointment_time}|${fbAppt.service_id}`;
+        const existing = merged.get(key);
+        merged.set(key, existing ? { ...existing, firestore_id: fbAppt.firestore_id } : fbAppt);
+      }
+
+      const sorted = Array.from(merged.values()).sort((a, b) =>
+        b.appointment_date.localeCompare(a.appointment_date)
       );
-      setAppointments(res.appointments);
+      setAppointments(sorted);
     } catch {
       // Handled gracefully
     } finally {
       setLoadingAppts(false);
     }
-  }, []);
+  }, [user]);
 
   const fetchAvailability = useCallback(async (dateStr: string) => {
     if (!dateStr) return;
     setLoadingSlots(true);
     try {
-      const res = await apiRequest<AvailabilityResponse>(
-        `/api/appointments/availability?date=${encodeURIComponent(dateStr)}`
+      const [backendRes, fbBooked] = await Promise.all([
+        apiRequest<AvailabilityResponse>(
+          `/api/appointments/availability?date=${encodeURIComponent(dateStr)}`
+        ).catch(() => ({
+          date: dateStr,
+          isOpenDay: isClinicOpenDate(dateStr),
+          bookedSlots: [] as string[],
+          allSlots: clinicConfig.booking.timeSlots,
+        })),
+        getFirestoreBookedSlots(dateStr),
+      ]);
+
+      const mergedBooked = Array.from(
+        new Set([...backendRes.bookedSlots, ...fbBooked])
       );
-      setAvailability(res);
+      const combined: AvailabilityResponse = {
+        ...backendRes,
+        bookedSlots: mergedBooked,
+      };
+      setAvailability(combined);
       setAppointmentTime((current) =>
-        res.bookedSlots.includes(current) || !res.isOpenDay ? '' : current
+        combined.bookedSlots.includes(current) || !combined.isOpenDay ? '' : current
       );
     } catch {
       setAvailability(null);
@@ -150,11 +223,12 @@ export function PatientPortalPage() {
 
   async function handleBookSubmit(e: FormEvent) {
     e.preventDefault();
+    if (!user) return;
     setError(null);
     setSuccessMsg(null);
 
     if (!isOpenDay) {
-      setError('The clinic is closed on Sundays. Please choose Monday–Saturday.');
+      setError('The clinic is closed on the selected day. Please choose another date.');
       return;
     }
     if (!appointmentTime) {
@@ -164,31 +238,81 @@ export function PatientPortalPage() {
 
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ appointment: PatientAppointment }>(
-        '/api/appointments',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            serviceId,
-            appointmentDate,
-            appointmentTime,
-            notes,
-          }),
-        }
+      const chosenService = servicesList.find(
+        (s) => s.id === serviceId
       );
+      if (!chosenService) {
+        throw new Error('Selected dental service is not recognized.');
+      }
 
-      setAppointments((prev) => [res.appointment, ...prev]);
+      let createdAppt: PatientAppointment;
+
+      if (user.uid) {
+        // Store booking in Cloud Firestore for Firebase-authenticated user
+        createdAppt = await createFirestoreAppointment({
+          user,
+          serviceId,
+          serviceName: chosenService.name,
+          appointmentDate,
+          appointmentTime,
+          notes,
+          bookingSource: 'online',
+        });
+
+        // Best-effort sync to Express SQLite backend if session exists
+        if (user.id > 0) {
+          await apiRequest<{ appointment: PatientAppointment }>('/api/appointments', {
+            method: 'POST',
+            body: JSON.stringify({
+              serviceId,
+              appointmentDate,
+              appointmentTime,
+              notes,
+            }),
+          }).catch(() => null);
+        }
+      } else {
+        const res = await apiRequest<{ appointment: PatientAppointment }>(
+          '/api/appointments',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              serviceId,
+              appointmentDate,
+              appointmentTime,
+              notes,
+            }),
+          }
+        );
+        createdAppt = res.appointment;
+
+        // Also store booking in Cloud Firestore best-effort
+        const fbSaved = await createFirestoreAppointment({
+          user,
+          serviceId,
+          serviceName: chosenService.name,
+          appointmentDate,
+          appointmentTime,
+          notes,
+          bookingSource: 'online',
+        }).catch(() => null);
+        if (fbSaved?.firestore_id) {
+          createdAppt = { ...createdAppt, firestore_id: fbSaved.firestore_id };
+        }
+      }
+
+      setAppointments((prev) => [createdAppt, ...prev]);
       setNotes('');
       setAppointmentTime('');
       setSuccessMsg(
-        `Appointment confirmed for ${formatReadableDate(res.appointment.appointment_date)} at ${res.appointment.appointment_time}.`
+        `Appointment confirmed for ${formatReadableDate(createdAppt.appointment_date)} at ${createdAppt.appointment_time}.`
       );
       setActiveTab('appointments');
       setApptFilter('upcoming');
       void fetchAvailability(appointmentDate);
     } catch (err) {
       setError(
-        err instanceof ApiError ? err.message : 'Unable to reserve appointment.'
+        err instanceof ApiError ? err.message : mapFirebaseError(err)
       );
       void fetchAvailability(appointmentDate);
     } finally {
@@ -197,23 +321,43 @@ export function PatientPortalPage() {
   }
 
   async function handleCancelAppointment(id: number) {
+    const target = appointments.find((a) => a.id === id);
     setActionBusyId(id);
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await apiRequest<{ appointment: PatientAppointment }>(
-        `/api/appointments/${id}/cancel`,
-        { method: 'PATCH' }
-      );
+      let updated: PatientAppointment | null = null;
+
+      if (target?.firestore_id) {
+        updated = await cancelFirestoreAppointment(target.firestore_id);
+      }
+
+      if (id > 0 && id < 100000) {
+        const res = await apiRequest<{ appointment: PatientAppointment }>(
+          `/api/appointments/${id}/cancel`,
+          { method: 'PATCH' }
+        ).catch(() => null);
+        if (res?.appointment) {
+          updated = {
+            ...res.appointment,
+            firestore_id: target?.firestore_id,
+          };
+        }
+      }
+
       setAppointments((prev) =>
-        prev.map((a) => (a.id === id ? res.appointment : a))
+        prev.map((a) =>
+          a.id === id
+            ? updated || { ...a, status: 'Cancelled' }
+            : a
+        )
       );
       setConfirmCancelId(null);
       setSuccessMsg('Your appointment has been cancelled.');
       void fetchAvailability(appointmentDate);
     } catch (err) {
       setError(
-        err instanceof ApiError ? err.message : 'Could not cancel appointment.'
+        err instanceof ApiError ? err.message : mapFirebaseError(err)
       );
     } finally {
       setActionBusyId(null);
@@ -226,15 +370,23 @@ export function PatientPortalPage() {
 
   const filteredAppointments = appointments.filter((appt) => {
     if (apptFilter === 'upcoming') {
-      return appt.status === 'Confirmed' || appt.status === 'Rescheduled';
+      return (
+        appt.status === 'Pending' ||
+        appt.status === 'Confirmed' ||
+        appt.status === 'Rescheduled'
+      );
     }
     if (apptFilter === 'past') {
-      return appt.status === 'Completed' || appt.status === 'Cancelled';
+      return (
+        appt.status === 'Completed' ||
+        appt.status === 'Cancelled' ||
+        appt.status === 'Rejected'
+      );
     }
     return true;
   });
 
-  const selectedService = clinicConfig.servicesSection.items.find(
+  const selectedService = servicesList.find(
     (s) => s.id === serviceId
   );
 
@@ -338,7 +490,7 @@ export function PatientPortalPage() {
                 </div>
 
                 <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                  {clinicConfig.servicesSection.items.map((service) => {
+                  {servicesList.map((service) => {
                     const selected = service.id === serviceId;
                     return (
                       <button
@@ -380,7 +532,7 @@ export function PatientPortalPage() {
                   2. Select preferred date & time
                 </h2>
                 <p className="mt-1 text-xs text-slate-500">
-                  Open Monday through Saturday. Closed Sundays.
+                  Open daily, 9:30 AM – 9:00 PM.
                 </p>
 
                 <div className="mt-4 grid gap-6 sm:grid-cols-12">
@@ -403,7 +555,7 @@ export function PatientPortalPage() {
                     />
                     {!isOpenDay && (
                       <p className="mt-2 text-xs font-medium text-amber-700">
-                        The clinic is closed on Sundays. Please pick Monday–Saturday.
+                        The clinic is closed on the selected date. Please pick an open day.
                       </p>
                     )}
                   </div>
@@ -459,7 +611,7 @@ export function PatientPortalPage() {
                   htmlFor="booking-notes"
                   className="block font-display text-lg font-bold text-[#0F292E]"
                 >
-                  3. Notes for Dr. Vance{' '}
+                  3. Notes for the Dentist{' '}
                   <span className="text-sm font-normal text-slate-400">(optional)</span>
                 </label>
                 <p className="mt-1 text-xs text-slate-500">

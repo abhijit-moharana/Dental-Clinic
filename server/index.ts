@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import path from 'node:path';
 import fs from 'node:fs';
 import express from 'express';
@@ -6,7 +7,11 @@ import { attachAuth } from './auth.js';
 import { authRouter } from './routes/authRoutes.js';
 import { appointmentRouter } from './routes/appointmentRoutes.js';
 import { adminRouter } from './routes/adminRoutes.js';
+import { publicRouter } from './routes/publicRoutes.js';
 import './db.js';
+import { initFirebaseAdmin } from './firebaseAdmin.js';
+
+initFirebaseAdmin();
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
@@ -16,9 +21,10 @@ app.use(cookieParser());
 app.use(attachAuth);
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'lumina-dental-api' });
+  res.json({ status: 'ok', service: 'raj-dental-api' });
 });
 
+app.use('/api', publicRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/appointments', appointmentRouter);
 app.use('/api/admin', adminRouter);
@@ -49,5 +55,5 @@ app.use(
 );
 
 app.listen(PORT, () => {
-  console.log(`Lumina Dental API server listening on http://localhost:${PORT}`);
+  console.log(`Raj Dental Clinic API server listening on http://localhost:${PORT}`);
 });

@@ -8,16 +8,20 @@ import {
   CalendarCheck2,
   Check,
   ChevronDown,
+  ChevronUp,
   Clock,
+  ExternalLink,
   MoveRight,
   Quote,
   ShieldCheck,
   Star,
 } from 'lucide-react';
-import { clinicConfig, type GalleryAspectVariant } from '@shared/clinicConfig';
+import { clinicConfig, type DentalService, type GalleryAspectVariant, type PatientReview, type ServiceIconName } from '@shared/clinicConfig';
 import { ClinicHeader } from '@/components/ClinicHeader';
 import { ClinicFooter } from '@/components/ClinicFooter';
 import { ServiceIcon } from '@/components/ServiceIcon';
+import { apiRequest } from '@/lib/api';
+import type { ManagedReviewItem, ManagedServiceItem } from '@/types/clinic';
 
 gsap.registerPlugin(ScrollTrigger);
 ScrollTrigger.config({ ignoreMobileResize: true });
@@ -68,6 +72,49 @@ export function HomePage() {
 
   const [darkContext, setDarkContext] = useState<'none' | 'hero' | 'section'>('hero');
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+  const [showAllServices, setShowAllServices] = useState(false);
+  const [servicesList, setServicesList] = useState<DentalService[]>(servicesSection.items);
+  const [reviewsList, setReviewsList] = useState<PatientReview[]>(reviewsSection.items);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ services: ManagedServiceItem[] }>('/api/services')
+      .then((res) => {
+        if (active && Array.isArray(res.services) && res.services.length > 0) {
+          setServicesList(
+            res.services.map((s) => ({
+              id: s.id,
+              name: s.name,
+              durationMinutes: s.durationMinutes,
+              summary: s.summary,
+              icon: (s.icon || 'shield') as ServiceIconName,
+            }))
+          );
+        }
+      })
+      .catch(() => {});
+
+    apiRequest<{ reviews: ManagedReviewItem[] }>('/api/reviews')
+      .then((res) => {
+        if (active && Array.isArray(res.reviews) && res.reviews.length > 0) {
+          setReviewsList(
+            res.reviews.map((r) => ({
+              id: r.id,
+              patientName: r.patientName,
+              treatment: r.treatment,
+              quote: r.quote,
+              rating: r.rating,
+              visitLabel: r.visitLabel,
+            }))
+          );
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Auto-adapt sticky header contrast across light and dark sections (rAF-throttled)
   useEffect(() => {
@@ -247,6 +294,16 @@ export function HomePage() {
     };
   }, []);
 
+  const visibleServices = showAllServices
+    ? servicesList
+    : servicesList.slice(0, 6);
+  const remainingServiceCount = Math.max(0, servicesList.length - 6);
+
+  function handleToggleMoreServices() {
+    setShowAllServices((prev) => !prev);
+    window.requestAnimationFrame(() => ScrollTrigger.refresh());
+  }
+
   function scrollToSectionTwo() {
     const sectionTwo = document.getElementById('overview');
     sectionTwo?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -264,82 +321,74 @@ export function HomePage() {
       />
 
       <main>
-        {/* 1. OPENING FULL-BLEED EDITORIAL HERO (Dark Anchor + GPU Scroll Shrink) */}
+        {/* 1. OPENING FULL-BLEED EDITORIAL HERO (Natural Dentist-Patient Photo + GPU Scroll Shrink) */}
         <section
           ref={openingHeroRef}
           data-dark-section="hero"
           aria-label="Welcome"
-          className="relative flex h-screen h-[100svh] min-h-[580px] w-full items-end overflow-hidden bg-[#FAF9F6] md:items-center"
+          className="relative flex h-screen h-[100svh] min-h-[600px] w-full flex-col justify-end overflow-hidden bg-[#FAF9F6] md:flex-row md:items-center"
         >
           {/* Outer page-load clip reveal */}
           <div className="hero-clip-reveal absolute inset-0">
             {/* Inner GSAP scroll-scrubbed GPU frame (transform + borderRadius only) */}
             <div
               ref={heroScrollFrameRef}
-              className="relative h-full w-full overflow-hidden bg-[#0E2220] will-change-transform"
+              className="relative flex h-full w-full flex-col overflow-hidden bg-[#EAE4D9] will-change-transform md:block"
             >
-              <div className="hero-image-zoom h-full w-full">
+              {/* Photo layer: upper ~47% frame on mobile so BOTH patient & dentist fit cleanly; full-bleed 16:9 on desktop */}
+              <div className="hero-image-zoom relative h-[47svh] min-h-[260px] w-full shrink-0 overflow-hidden md:h-full md:w-full">
                 <img
                   src={openingHero.imageUrl}
                   alt={openingHero.imageAlt}
                   fetchPriority="high"
                   loading="eager"
                   decoding="async"
-                  className="h-full w-full object-cover object-[68%_center] md:object-center"
+                  className="h-full w-full object-cover object-[70%_20%] md:object-center"
+                />
+
+                {/* Mobile-only bottom feather blending photo smoothly into the warm plaster base */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-20 md:hidden"
+                  style={{
+                    background:
+                      'linear-gradient(180deg, rgba(234, 228, 217, 0) 0%, #EAE4D9 100%)',
+                  }}
                 />
               </div>
-
-              {/* Atmospheric Directional Contrast Overlay (Desktop) */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 hidden md:block"
-                style={{
-                  background:
-                    'linear-gradient(90deg, rgba(14, 34, 32, 0.76) 0%, rgba(14, 34, 32, 0.42) 55%, rgba(14, 34, 32, 0.16) 100%)',
-                }}
-              />
-
-              {/* Atmospheric Bottom-Weighted Scrim (Mobile < 768px) */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 md:hidden"
-                style={{
-                  background:
-                    'linear-gradient(180deg, rgba(14, 34, 32, 0.28) 0%, rgba(14, 34, 32, 0.80) 100%)',
-                }}
-              />
             </div>
           </div>
 
-          {/* Single Left-Aligned Editorial Statement */}
+          {/* Left-Aligned Editorial Headline & Supporting Text */}
           <div
             ref={heroTextOverlayRef}
-            className="relative z-10 mx-auto w-full max-w-6xl px-6 pb-20 will-change-transform sm:px-6 md:px-8 md:pb-0"
+            className="relative z-10 mx-auto w-full max-w-7xl px-6 pb-16 pt-3 will-change-transform sm:px-8 md:px-10 md:pb-0 md:pt-12"
           >
-            <h1 className="hero-text-glide max-w-[92%] font-display text-[clamp(2rem,5vw,4.25rem)] font-semibold leading-[1.12] tracking-[-0.025em] text-white md:max-w-[16ch]">
-              {openingHero.headlineLines.map((line) => (
-                <span key={line} className="block">
-                  {line}
-                </span>
-              ))}
-            </h1>
+            <div className="hero-text-glide max-w-[350px] sm:max-w-[390px] md:max-w-[360px] lg:max-w-[405px]">
+              <h1 className="font-hero-serif text-[40px] font-medium leading-[1.08] tracking-[-0.02em] text-[#292C28] md:text-[68px]">
+                {openingHero.headline}
+              </h1>
+              <p className="font-hero-sans mt-3.5 max-w-[340px] text-[15px] font-normal leading-[1.55] text-[#292C28]/85 md:mt-6 md:max-w-[375px] md:text-[17px] md:leading-[1.6]">
+                {openingHero.supportingText}
+              </p>
+            </div>
           </div>
 
           {/* Minimal Bottom-Center Scroll Cue */}
           <div
             ref={heroCueFadeRef}
-            className="absolute bottom-5 left-1/2 z-10 -translate-x-1/2 will-change-transform"
+            className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 will-change-transform md:bottom-5"
           >
             <button
               type="button"
               onClick={scrollToSectionTwo}
               aria-label={openingHero.scrollCueLabel}
-              className="hero-scroll-cue group flex flex-col items-center gap-1.5 rounded-full px-3 py-2 text-white/80 transition-colors hover:text-white focus-visible:outline-white"
+              className="hero-scroll-cue group flex flex-col items-center gap-1 rounded-full px-3 py-1.5 text-[#292C28]/75 transition-colors hover:text-[#292C28] focus-visible:outline-[#292C28]"
             >
-              <span className="hover-pop-nav flex flex-col items-center gap-1.5">
+              <span className="hover-pop-nav flex flex-col items-center gap-1">
                 <span
                   aria-hidden="true"
-                  className="scroll-line-pulse h-6 w-px bg-white/75 transition-colors group-hover:bg-white"
+                  className="scroll-line-pulse h-5 w-px bg-[#292C28]/60 transition-colors group-hover:bg-[#292C28] md:h-6"
                 />
                 <ChevronDown
                   className="h-4 w-4 transition-transform duration-300 group-hover:translate-y-0.5"
@@ -514,7 +563,7 @@ export function HomePage() {
             </div>
 
             <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {servicesSection.items.map((service) => (
+              {visibleServices.map((service) => (
                 <article
                   key={service.id}
                   className="hover-pop-card flex flex-col justify-between rounded-2xl border border-stone-200/90 bg-white p-6 shadow-xs"
@@ -550,6 +599,28 @@ export function HomePage() {
                 </article>
               ))}
             </div>
+
+            {remainingServiceCount > 0 && (
+              <div className="mt-8 flex justify-center">
+                <button
+                  type="button"
+                  aria-expanded={showAllServices}
+                  onClick={handleToggleMoreServices}
+                  className="hover-pop-btn inline-flex h-11 items-center gap-2 rounded-xl border border-stone-300 bg-white px-6 text-sm font-semibold text-[#0F292E] shadow-xs hover:border-[#0D6E6E]/40 hover:bg-stone-50"
+                >
+                  <span>
+                    {showAllServices
+                      ? 'Show fewer treatments'
+                      : `More treatments (+${remainingServiceCount})`}
+                  </span>
+                  {showAllServices ? (
+                    <ChevronUp className="h-4 w-4 text-[#0D6E6E]" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-[#0D6E6E]" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         </section>
 
@@ -630,20 +701,31 @@ export function HomePage() {
         {/* 6. PATIENT REVIEWS — Warm Off-White (#FAF9F6) */}
         <section id="reviews" className="scroll-mt-16 bg-[#FAF9F6] py-16 sm:py-24">
           <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-            <div className="max-w-2xl">
-              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#0D6E6E]">
-                {reviewsSection.eyebrow}
-              </p>
-              <h2 className="mt-2 font-display text-3xl font-bold tracking-tight text-[#0F292E] sm:text-4xl">
-                {reviewsSection.headline}
-              </h2>
-              <p className="mt-3 text-base text-slate-600">
-                {reviewsSection.subheadline}
-              </p>
+            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+              <div className="max-w-2xl">
+                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#0D6E6E]">
+                  {reviewsSection.eyebrow}
+                </p>
+                <h2 className="mt-2 font-display text-3xl font-bold tracking-tight text-[#0F292E] sm:text-4xl">
+                  {reviewsSection.headline}
+                </h2>
+                <p className="mt-3 text-base text-slate-600">
+                  {reviewsSection.subheadline}
+                </p>
+              </div>
+              <a
+                href={reviewsSection.googleReviewsUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="hover-pop-btn inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 text-sm font-semibold text-[#0F292E] shadow-xs hover:border-[#0D6E6E]/40 hover:bg-stone-50"
+              >
+                <span>View Google Reviews</span>
+                <ExternalLink className="h-4 w-4 text-[#0D6E6E]" aria-hidden="true" />
+              </a>
             </div>
 
             <div className="mt-10 grid gap-6 md:grid-cols-3">
-              {reviewsSection.items.map((review) => (
+              {reviewsList.map((review) => (
                 <article
                   key={review.id}
                   className="hover-pop-card flex flex-col justify-between rounded-2xl border border-stone-200/90 bg-white p-6 shadow-xs"

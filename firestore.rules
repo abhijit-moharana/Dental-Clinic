@@ -1,0 +1,95 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        request.auth.token.role == 'admin'
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Patient & user profiles
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      // Patients can create/update their own profile, but cannot escalate role to admin
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.role == 'patient';
+      allow update: if isAdmin() || (
+        isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.role == resource.data.role
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Appointments (strictly private to owning patient or admin)
+    match /appointments/{appointmentId} {
+      allow read: if isAdmin() || (
+        isSignedIn() && resource.data.patientUid == request.auth.uid
+      );
+
+      allow create: if isAdmin() || (
+        isSignedIn()
+        && request.resource.data.patientUid == request.auth.uid
+        && request.resource.data.status in ['Confirmed', 'Pending']
+        && request.resource.data.serviceId is string
+        && request.resource.data.appointmentDate is string
+        && request.resource.data.appointmentTime is string
+      );
+
+      // Patients can only cancel their own upcoming appointments; admins can accept/reject/reschedule/complete
+      allow update: if isAdmin() || (
+        isSignedIn()
+        && resource.data.patientUid == request.auth.uid
+        && request.resource.data.patientUid == resource.data.patientUid
+        && request.resource.data.status == 'Cancelled'
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // Public non-PII slot lock documents (date + time + status only) to prevent double-booking
+    match /slotLocks/{slotKey} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || (
+        isSignedIn()
+        && request.resource.data.appointmentDate is string
+        && request.resource.data.appointmentTime is string
+        && request.resource.data.status in ['Pending', 'Confirmed', 'Rescheduled', 'Cancelled', 'Rejected']
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Dental services catalog (publicly readable, admin-managed)
+    match /services/{serviceId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Patient reviews (publicly readable when published, admin-managed)
+    match /reviews/{reviewId} {
+      allow read: if resource.data.published == true || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // Website enquiries (visitors can submit new enquiries; only admins can view/manage)
+    match /enquiries/{enquiryId} {
+      allow create: if request.resource.data.name is string
+        && request.resource.data.name.size() >= 2
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 5
+        && request.resource.data.status == 'New';
+      allow read, update, delete: if isAdmin();
+    }
+  }
+}

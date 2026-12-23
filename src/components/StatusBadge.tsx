@@ -1,10 +1,23 @@
-import { CheckCircle2, CalendarClock, CheckCheck, XCircle } from 'lucide-react';
+import {
+  Ban,
+  CalendarClock,
+  CheckCheck,
+  CheckCircle2,
+  Clock,
+  XCircle,
+} from 'lucide-react';
 import type { AppointmentStatus } from '@/types/clinic';
 
 const STATUS_STYLES: Record<
   AppointmentStatus,
   { bg: string; text: string; border: string; icon: typeof CheckCircle2 }
 > = {
+  Pending: {
+    bg: 'bg-sky-50',
+    text: 'text-sky-900',
+    border: 'border-sky-200',
+    icon: Clock,
+  },
   Confirmed: {
     bg: 'bg-emerald-50',
     text: 'text-emerald-900',
@@ -29,10 +42,16 @@ const STATUS_STYLES: Record<
     border: 'border-rose-200',
     icon: XCircle,
   },
+  Rejected: {
+    bg: 'bg-stone-100',
+    text: 'text-stone-800',
+    border: 'border-stone-300',
+    icon: Ban,
+  },
 };
 
 export function StatusBadge({ status }: { status: AppointmentStatus }) {
-  const style = STATUS_STYLES[status];
+  const style = STATUS_STYLES[status] || STATUS_STYLES.Confirmed;
   const Icon = style.icon;
 
   return (
