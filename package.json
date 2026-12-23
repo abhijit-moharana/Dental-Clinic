@@ -2,12 +2,16 @@
   "name": "lumina-dental-studio",
   "version": "1.0.0",
   "description": "Modern dental clinic website and appointment booking platform",
+  "main": "dist-server/server/index.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "concurrently -k -n api,web -c cyan,green \"tsx watch server/index.ts\" \"vite\"",
     "dev:server": "tsx watch server/index.ts",
     "dev:client": "vite",
-    "build": "vite build",
-    "start": "tsx server/index.ts",
+    "build": "vite build && tsc -p tsconfig.server.json",
+    "start": "node dist-server/server/index.js",
     "typecheck": "tsc --noEmit",
     "set-admin": "tsx server/scripts/setAdminClaim.ts"
   },

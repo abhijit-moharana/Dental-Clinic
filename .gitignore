@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-server/
 server/data/
 server/serviceAccountKey.json
 *serviceAccount*.json
