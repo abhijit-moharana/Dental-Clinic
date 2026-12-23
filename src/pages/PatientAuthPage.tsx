@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { AlertCircle, ArrowLeft, CheckCircle2, Lock, Mail, Phone, User } from 'lucide-react';
 import { clinicConfig } from '@shared/clinicConfig';
@@ -6,6 +6,7 @@ import { ClinicHeader } from '@/components/ClinicHeader';
 import { useAuth } from '@/context/AuthContext';
 import { apiRequest } from '@/lib/api';
 import {
+  consumeGoogleRedirectError,
   loginPatientWithFirebase,
   loginPatientWithGoogle,
   mapFirebaseError,
@@ -33,6 +34,13 @@ export function PatientAuthPage() {
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const redirectErr = consumeGoogleRedirectError();
+    if (redirectErr) {
+      setError(redirectErr);
+    }
+  }, []);
 
   if (!loading && user?.role === 'patient') {
     return <Navigate to={redirectTarget} replace />;
@@ -131,11 +139,14 @@ export function PatientAuthPage() {
     setSubmitting(true);
     try {
       const googleUser = await loginPatientWithGoogle();
+      if (!googleUser) {
+        // Redirect flow initiated (popup blocked or mobile browser)
+        return;
+      }
       setUser(googleUser);
       navigate(redirectTarget, { replace: true });
     } catch (err) {
       setError(mapFirebaseError(err));
-    } finally {
       setSubmitting(false);
     }
   }

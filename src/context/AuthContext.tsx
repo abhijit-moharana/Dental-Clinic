@@ -3,8 +3,10 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { apiRequest } from '@/lib/api';
 import { firebaseAuth } from '@/lib/firebase';
 import {
+  completeGoogleRedirectSignIn,
   getPatientProfileFromFirestore,
   logoutFirebase,
+  syncPatientSessionWithBackend,
 } from '@/lib/firebaseService';
 import type { AuthUser } from '@/types/clinic';
 
@@ -64,25 +66,65 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let settled = false;
+    let redirectHandled = false;
+
+    void completeGoogleRedirectSignIn()
+      .then((redirectUser) => {
+        if (redirectUser) {
+          redirectHandled = true;
+          settled = true;
+          setUser(redirectUser);
+          setLoading(false);
+        }
+      })
+      .catch(() => {});
 
     const unsubscribe = onAuthStateChanged(firebaseAuth, async (fbUser) => {
       try {
+        if (redirectHandled) return;
+
         const backendRes = await apiRequest<{ user: AuthUser | null }>(
           '/api/auth/me'
         ).catch(() => ({ user: null }));
 
-        if (backendRes.user?.role === 'admin') {
-          setUser(backendRes.user);
-        } else if (fbUser) {
+        if (fbUser) {
           const tokenRes = await fbUser.getIdTokenResult().catch(() => null);
           const hasAdminClaim =
             tokenRes?.claims?.admin === true || tokenRes?.claims?.role === 'admin';
-          const fbProfile = await getPatientProfileFromFirestore(fbUser);
-          setUser({
-            ...fbProfile,
-            role: hasAdminClaim ? 'admin' : fbProfile.role,
-            id: backendRes.user?.id || 0,
-          });
+
+          if (hasAdminClaim && backendRes.user?.role === 'admin') {
+            setUser(backendRes.user);
+          } else if (hasAdminClaim) {
+            const fbProfile = await getPatientProfileFromFirestore(fbUser);
+            setUser({
+              ...fbProfile,
+              role: 'admin',
+              id: backendRes.user?.id || 0,
+            });
+          } else {
+            // Firebase user is a patient: if backend session is missing or belonged to another/admin user, sync cleanly
+            let activePatient =
+              backendRes.user?.role === 'patient' &&
+              (!backendRes.user.uid || backendRes.user.uid === fbUser.uid)
+                ? backendRes.user
+                : null;
+
+            if (!activePatient) {
+              activePatient = await syncPatientSessionWithBackend(fbUser).catch(
+                () => null
+              );
+            }
+
+            if (activePatient) {
+              setUser({ ...activePatient, uid: fbUser.uid });
+            } else {
+              const fbProfile = await getPatientProfileFromFirestore(fbUser);
+              setUser({
+                ...fbProfile,
+                id: backendRes.user?.role === 'patient' ? backendRes.user.id : 0,
+              });
+            }
+          }
         } else if (backendRes.user) {
           setUser(backendRes.user);
         } else {

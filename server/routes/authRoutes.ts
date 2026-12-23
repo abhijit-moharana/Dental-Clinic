@@ -240,8 +240,16 @@ authRouter.post('/patient/firebase-session', async (req, res) => {
 
     if (!user && email) {
       user = db
-        .prepare("SELECT * FROM users WHERE LOWER(email) = ? AND role = 'patient'")
+        .prepare('SELECT * FROM users WHERE LOWER(email) = ?')
         .get(email) as unknown as DbUser | undefined;
+    }
+
+    if (user && user.role === 'admin') {
+      res.status(403).json({
+        error:
+          'This email is registered as an Administrator account. Please sign in through the Dentist / Admin portal.',
+      });
+      return;
     }
 
     if (user) {

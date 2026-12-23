@@ -1,7 +1,9 @@
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User as FirebaseUser,
@@ -78,9 +80,19 @@ export function mapFirebaseError(err: unknown): string {
     case 'auth/operation-not-allowed':
       return 'This sign-in provider is not enabled yet in Firebase Authentication.';
     case 'auth/popup-closed-by-user':
-      return 'Google sign-in popup was closed before completing.';
+      return 'Google sign-in window was closed before completing.';
     case 'auth/popup-blocked':
-      return 'Popup was blocked by your browser. Please allow popups and try again.';
+      return 'Popup was blocked by your browser. Redirecting to Google Sign-In...';
+    case 'auth/cancelled-popup-request':
+      return 'Another sign-in window is already open. Please finish or close it and try again.';
+    case 'auth/unauthorized-domain':
+      return 'This website domain is not authorized for Google Sign-In. Add it in Firebase Console → Authentication → Settings → Authorized domains.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using email/password login. Please sign in with your password instead.';
+    case 'auth/network-request-failed':
+      return 'Network error while connecting to Google/Firebase. Please check your internet connection and try again.';
+    case 'auth/internal-error':
+      return 'Google Sign-In encountered a temporary browser or configuration error. Please try again.';
     case 'permission-denied':
       return 'Firestore permissions denied. Please check your Cloud Firestore security rules.';
     default:
@@ -168,27 +180,39 @@ export async function getPatientProfileFromFirestore(
   };
 }
 
-async function syncPatientSessionWithBackend(
+export async function syncPatientSessionWithBackend(
   fbUser: FirebaseUser,
   extra?: { fullName?: string; phone?: string | null }
 ): Promise<AuthUser | null> {
-  try {
-    const idToken = await fbUser.getIdToken();
-    const res = await apiRequest<{ user: AuthUser }>(
-      '/api/auth/patient/firebase-session',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          idToken,
-          fullName: extra?.fullName || fbUser.displayName || undefined,
-          phone: extra?.phone || fbUser.phoneNumber || undefined,
-        }),
-      }
-    );
-    return res.user;
-  } catch {
-    return null;
+  const idToken = await fbUser.getIdToken();
+  const response = await fetch('/api/auth/patient/firebase-session', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      idToken,
+      fullName: extra?.fullName || fbUser.displayName || undefined,
+      phone: extra?.phone || fbUser.phoneNumber || undefined,
+    }),
+  });
+
+  if (response.ok) {
+    const data = (await response.json()) as { user: AuthUser };
+    return data.user;
   }
+
+  const errPayload = (await response.json().catch(() => ({}))) as {
+    error?: string;
+    code?: string;
+  };
+
+  // Propagate real authorization/validation rejections (e.g. Admin account trying Patient portal)
+  if (response.status >= 400 && response.status < 500 && response.status !== 404) {
+    throw new Error(errPayload.error || 'Unable to verify patient session.');
+  }
+
+  // Backend unavailable or Admin SDK unconfigured: allow Firestore client auth fallback
+  return null;
 }
 
 export async function registerPatientWithFirebase(params: {
@@ -283,9 +307,20 @@ export async function loginPatientWithFirebase(params: {
   return backendUser ? { ...firestoreUser, id: backendUser.id } : firestoreUser;
 }
 
-export async function loginPatientWithGoogle(): Promise<AuthUser> {
-  const cred = await signInWithPopup(firebaseAuth, googleProvider);
-  const idTokenResult = await cred.user.getIdTokenResult();
+const GOOGLE_REDIRECT_ERROR_KEY = 'raj_google_redirect_error';
+
+export function consumeGoogleRedirectError(): string | null {
+  try {
+    const msg = window.sessionStorage.getItem(GOOGLE_REDIRECT_ERROR_KEY);
+    if (msg) window.sessionStorage.removeItem(GOOGLE_REDIRECT_ERROR_KEY);
+    return msg;
+  } catch {
+    return null;
+  }
+}
+
+async function completeGooglePatientSignIn(fbUser: FirebaseUser): Promise<AuthUser> {
+  const idTokenResult = await fbUser.getIdTokenResult();
 
   if (
     idTokenResult.claims.admin === true ||
@@ -297,35 +332,115 @@ export async function loginPatientWithGoogle(): Promise<AuthUser> {
     );
   }
 
-  const existing = await getDoc(doc(firestoreDb, 'users', cred.user.uid)).catch(
+  const existing = await getDoc(doc(firestoreDb, 'users', fbUser.uid)).catch(
     () => null
   );
-
-  const firestoreUser =
+  const existingData =
     existing && existing.exists()
-      ? await savePatientProfileToFirestore(cred.user, {
-          fullName:
-            (existing.data() as { fullName?: string }).fullName ||
-            cred.user.displayName ||
-            cred.user.email ||
-            'Patient',
-          email: cred.user.email,
-          phone:
-            (existing.data() as { phone?: string | null }).phone ||
-            cred.user.phoneNumber,
-        })
-      : await savePatientProfileToFirestore(cred.user, {
-          fullName: cred.user.displayName || cred.user.email || 'Patient',
-          email: cred.user.email,
-          phone: cred.user.phoneNumber,
-        });
+      ? (existing.data() as { fullName?: string; phone?: string | null })
+      : null;
 
-  const backendUser = await syncPatientSessionWithBackend(cred.user, {
-    fullName: firestoreUser.fullName,
-    phone: firestoreUser.phone,
+  const fullName =
+    existingData?.fullName ||
+    fbUser.displayName ||
+    fbUser.email ||
+    'Patient';
+  const phone = existingData?.phone ?? fbUser.phoneNumber ?? null;
+
+  // Sync backend session (also upserts SQLite & Firestore via Admin SDK)
+  const backendUser = await syncPatientSessionWithBackend(fbUser, {
+    fullName,
+    phone,
+  }).catch((err) => {
+    // Only ignore network outages; rethrow explicit 4xx rejections (after signing out)
+    if (err instanceof Error && !err.message.includes('Failed to fetch')) {
+      return Promise.reject(err);
+    }
+    return null;
   });
 
-  return backendUser ? { ...firestoreUser, id: backendUser.id } : firestoreUser;
+  // Also ensure client Firestore user doc exists (non-fatal if Admin SDK already synced it)
+  let firestoreUser: AuthUser | null = null;
+  try {
+    if (existingData) {
+      await setDoc(
+        doc(firestoreDb, 'users', fbUser.uid),
+        {
+          uid: fbUser.uid,
+          role: 'patient',
+          fullName: fullName.trim(),
+          email: fbUser.email ? fbUser.email.toLowerCase() : null,
+          phone: normalizePhoneClient(phone).display,
+          phoneNormalized: normalizePhoneClient(phone).normalized,
+          loginEmail: fbUser.email || null,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      firestoreUser = {
+        id: backendUser?.id || 0,
+        uid: fbUser.uid,
+        role: 'patient',
+        fullName: fullName.trim(),
+        email: fbUser.email ? fbUser.email.toLowerCase() : null,
+        phone: normalizePhoneClient(phone).display,
+      };
+    } else {
+      firestoreUser = await savePatientProfileToFirestore(fbUser, {
+        fullName,
+        email: fbUser.email,
+        phone,
+      });
+    }
+  } catch (fsErr) {
+    if (!backendUser) {
+      throw fsErr;
+    }
+  }
+
+  return backendUser
+    ? { ...backendUser, uid: fbUser.uid }
+    : firestoreUser!;
+}
+
+export async function completeGoogleRedirectSignIn(): Promise<AuthUser | null> {
+  try {
+    const result = await getRedirectResult(firebaseAuth);
+    if (!result?.user) return null;
+    return await completeGooglePatientSignIn(result.user);
+  } catch (err) {
+    try {
+      window.sessionStorage.setItem(
+        GOOGLE_REDIRECT_ERROR_KEY,
+        mapFirebaseError(err)
+      );
+    } catch {
+      // Ignore storage errors
+    }
+    return null;
+  }
+}
+
+export async function loginPatientWithGoogle(): Promise<AuthUser | null> {
+  try {
+    const cred = await signInWithPopup(firebaseAuth, googleProvider);
+    return await completeGooglePatientSignIn(cred.user);
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(firebaseAuth, googleProvider);
+      return null;
+    }
+
+    throw err;
+  }
 }
 
 /**
